@@ -151,8 +151,7 @@ class ReadBookApp : Application() {
                 )
                 if (ReadingStateRepair.shouldClearStaleDailyLimit(
                         state = state,
-                        todayReadingSeconds = preferenceManager.todayReadingSeconds,
-                        dailyLimitMinutes = preferenceManager.dailyLimitMinutes
+                        nowEpochMillis = beijingTimeProvider.currentInstant().toEpochMilli()
                     )
                 ) {
                     Log.i(

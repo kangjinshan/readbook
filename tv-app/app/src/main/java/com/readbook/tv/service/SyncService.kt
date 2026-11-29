@@ -25,6 +25,8 @@ import kotlinx.coroutines.flow.StateFlow
 class SyncService : Service() {
 
     companion object {
+        private val authorizedBook = MutableStateFlow<Long?>(null)
+        val authorizedSessionBook: StateFlow<Long?> = authorizedBook
         private const val TAG = "SyncService"
         const val ACTION_START_SYNC = "start_sync"
         const val ACTION_STOP_SYNC = "stop_sync"
@@ -49,6 +51,7 @@ class SyncService : Service() {
         }
 
         fun startSession(context: Context, bookId: Long, startPage: Int) {
+            authorizedBook.value = null
             startServiceCompat(context, Intent(context, SyncService::class.java).apply {
                 action = ACTION_START_SESSION
                 putExtra(EXTRA_BOOK_ID, bookId)
@@ -57,6 +60,7 @@ class SyncService : Service() {
         }
 
         fun endSession(context: Context) {
+            authorizedBook.value = null
             startServiceCompat(context, Intent(context, SyncService::class.java).apply {
                 action = ACTION_END_SESSION
             })
@@ -100,6 +104,7 @@ class SyncService : Service() {
     private var currentPage: Int = 1
     private var sessionStartTime: Long = 0
     private var lastHeartbeatDurationSeconds: Long = 0
+    private val sessionRequestGeneration = java.util.concurrent.atomic.AtomicLong()
 
     // 状态流
     private val _syncState = MutableStateFlow<SyncState>(SyncState.Idle)
@@ -188,6 +193,7 @@ class SyncService : Service() {
     // ==================== 阅读会话 ====================
 
     private fun startReadingSession(bookId: Long, startPage: Int) {
+        val requestGeneration = sessionRequestGeneration.incrementAndGet()
         currentBookId = bookId
         currentPage = startPage
         sessionStartTime = System.currentTimeMillis()
@@ -198,6 +204,12 @@ class SyncService : Service() {
                 val response = ApiClient.tvApi.startSession(
                     SessionStartRequest(bookId, startPage)
                 )
+                if (requestGeneration != sessionRequestGeneration.get()) {
+                    response.data?.takeIf { it.allowed && !it.sessionId.isNullOrBlank() }?.let { stale ->
+                        runCatching { ApiClient.tvApi.endSession(SessionEndRequest(stale.sessionId, startPage)) }
+                    }
+                    return@launch
+                }
 
                 if (response.isSuccess() && response.data != null) {
                     val data = response.data
@@ -227,7 +239,7 @@ class SyncService : Service() {
                             data.message ?: "当前不允许阅读",
                             lockDurationMinutes * 60L
                         )
-                        endReadingSession()
+                        endReadingSession(requestGeneration)
                         return@launch
                     }
 
@@ -254,9 +266,11 @@ class SyncService : Service() {
                             maxOf(preferenceManager.continuousReadingSeconds, serverContinuousSeconds)
                     }
                     currentSessionId = data.sessionId
+                    if (currentBookId == bookId && requestGeneration == sessionRequestGeneration.get()) authorizedBook.value = bookId
                     startHeartbeat()
                 }
             } catch (e: Exception) {
+                if (requestGeneration != sessionRequestGeneration.get()) return@launch
                 Log.w(TAG, "会话启动失败，进入离线阅读模式: ${e.message}")
                 _syncState.value = SyncState.Error("离线阅读模式")
             }
@@ -317,7 +331,9 @@ class SyncService : Service() {
         }
     }
 
-    private fun endReadingSession() {
+    private fun endReadingSession(expectedGeneration: Long? = null) {
+        if (expectedGeneration == null) sessionRequestGeneration.incrementAndGet()
+        else if (!sessionRequestGeneration.compareAndSet(expectedGeneration, expectedGeneration + 1)) return
         val sessionId = currentSessionId
         val finalPage = currentPage
         val startedAt = sessionStartTime
@@ -355,6 +371,7 @@ class SyncService : Service() {
         heartbeatJob = null
         currentSessionId = null
         currentBookId = 0
+        authorizedBook.value = null
         currentPage = 1
         lastHeartbeatDurationSeconds = 0
     }

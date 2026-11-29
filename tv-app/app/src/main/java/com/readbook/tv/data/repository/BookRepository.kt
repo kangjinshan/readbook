@@ -7,6 +7,8 @@ import com.readbook.tv.data.model.*
 import com.readbook.tv.ui.shelf.ShelfBookItem
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.CancellationException
+import retrofit2.HttpException
 import java.io.File
 
 /**
@@ -21,6 +23,10 @@ class BookRepository(
     private val bookmarkDao: BookmarkDao,
     private val api: TvApi
 ) {
+    suspend fun getNarration(bookId: Long): BookNarrationData? {
+        val response = api.getNarration(bookId)
+        return response.data?.takeIf { response.isSuccess() && it.available }
+    }
     suspend fun lookupWord(request: WordLookupRequest): WordLookupData {
         val response = api.lookupWord(request)
         if (!response.isSuccess()) throw java.io.IOException(response.getErrorMessage())
@@ -350,12 +356,10 @@ class BookRepository(
      */
     suspend fun getChapterContent(bookId: Long, chapterIndex: Int): Chapter? {
         val localChapter = chapterDao.getChapterByIndex(bookId, chapterIndex) ?: return null
-        if (
-            !localChapter.content.isNullOrBlank()
-            || !localChapter.contentBlocksJson.isNullOrBlank()
-            || !localChapter.renderHtml.isNullOrBlank()
-        ) {
-            return localChapter
+        // Refresh the current chapter so a corrected publisher layout replaces
+        // a downloaded plain-text edition, while retaining offline reading.
+        val cached = localChapter.takeIf {
+            !it.content.isNullOrBlank() || !it.contentBlocksJson.isNullOrBlank() || !it.renderHtml.isNullOrBlank()
         }
 
         return try {
@@ -384,8 +388,10 @@ class BookRepository(
             } else {
                 null
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            null
+            if (e is HttpException && e.code() in 400..499) null else cached
         }
     }
 }

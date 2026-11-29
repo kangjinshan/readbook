@@ -8,6 +8,8 @@ import retrofit2.http.*
  * 电视端 API 接口定义
  */
 interface TvApi {
+    @GET("api/tv/books/{bookId}/narration")
+    suspend fun getNarration(@Path("bookId") bookId: Long): ApiResponse<BookNarrationData>
 
     @POST("api/tv/word-lookup")
     suspend fun lookupWord(@Body request: WordLookupRequest): ApiResponse<WordLookupData>

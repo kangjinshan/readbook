@@ -41,7 +41,8 @@ export const config = {
   storage: {
     originals: './storage/originals',
     parsed: './storage/parsed',
-    covers: './storage/covers'
+    covers: './storage/covers',
+    narration: './storage/narration'
   },
 
   // 文件上传配置

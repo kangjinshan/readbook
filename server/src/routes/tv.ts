@@ -13,9 +13,11 @@ import { buildStorageCoverUrl, getRequestOrigin } from '../utils/bookCover';
 import { clampRecordedDurationSeconds, parseStoredUtcDateTime } from '../utils/dateUtils';
 import type { ChapterContentBlock } from '../services/bookParserRuntime';
 import wordLookupRoutes from './wordLookup';
+import narrationRoutes from './narration';
 
 const router = Router();
 router.use(wordLookupRoutes);
+router.use(narrationRoutes);
 
 function buildParsedAssetUrl(origin: string, bookId: number, assetPath: string): string {
   const normalizedPath = assetPath

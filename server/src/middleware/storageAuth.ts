@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { error } from '../utils/response';
 import { ErrorCodes } from '../config';
 import { queryOne } from '../database';
+import { posix } from 'path';
 
 function canAdminAccessBook(adminId: number, bookId: number): boolean {
   const book = queryOne(
@@ -42,6 +43,15 @@ function authorizeBookAccess(req: Request, bookId: number): boolean {
  */
 export function storageAuth(req: Request, res: Response, next: NextFunction): void {
   const path = req.path;
+  // Narration assets are served only through the TV route, which checks token
+  // expiry, device binding, book ownership and the current child assignment.
+  let normalizedPath: string;
+  try { normalizedPath = posix.normalize(decodeURIComponent(path).replace(/\\/g, '/')); }
+  catch { error(res, ErrorCodes.BOOK_ACCESS_DENIED); return; }
+  if (normalizedPath === '/narration' || normalizedPath.startsWith('/narration/')) {
+    error(res, ErrorCodes.BOOK_ACCESS_DENIED);
+    return;
+  }
 
   // 健康检查和公开资源不需要权限
   if (path === '/health') {

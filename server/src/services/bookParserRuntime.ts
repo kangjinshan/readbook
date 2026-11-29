@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { createHash } from 'crypto';
 import { promises as fsPromises, readFileSync } from 'fs';
 import { config } from '../config';
 import { queryOne } from '../database';
@@ -10,6 +11,24 @@ const { readFile, writeFile, mkdir, readdir, copyFile, access, stat } = fsPromis
 let pdfParser: any = null;
 let mammothParser: any = null;
 const dynamicImport = new Function('specifier', 'return import(specifier)') as (specifier: string) => Promise<any>;
+
+/** Standard EPUB font obfuscation (not content encryption). */
+export function decodeEpubFont(data: Buffer, algorithm: string, identifier: string): Buffer {
+  let key: Buffer;
+  let length: number;
+  if (algorithm === 'http://www.idpf.org/2008/embedding') {
+    key = createHash('sha1').update(identifier.replace(/\s/g, '')).digest();
+    length = 1040;
+  } else if (algorithm === 'http://ns.adobe.com/pdf/enc#RC') {
+    const uuid = identifier.replace(/^urn:uuid:/i, '').replace(/-/g, '');
+    if (!/^[a-f0-9]{32}$/i.test(uuid)) return data;
+    key = Buffer.from(uuid, 'hex');
+    length = 1024;
+  } else return data;
+  const decoded = Buffer.from(data);
+  for (let i = 0; i < Math.min(length, decoded.length); i++) decoded[i] ^= key[i % key.length];
+  return decoded;
+}
 
 export interface BookMetadata {
   title: string;
@@ -455,6 +474,7 @@ class BookParserRunner {
   private readonly parsedDir: string;
   private readonly parsedAssetDir: string;
   private readonly parseMode: ParseMode;
+  private readonly renderCssCache = new Map<string, string>();
 
   constructor(payload: ParseBookPayload) {
     this.bookId = payload.bookId;
@@ -492,6 +512,36 @@ class BookParserRunner {
   private async parseEpub(): Promise<ParseResult> {
     const { initEpubFile } = await dynamicImport('@lingo-reader/epub-parser');
     const epub = await initEpubFile(this.originalPath, this.parsedAssetDir);
+    const zip = (epub as any).zip?.jsZip;
+    const encryptionFile = zip?.file('META-INF/encryption.xml');
+    const fontAlgorithms = new Map<string, string>();
+    let packageIdentifier = '';
+    if (encryptionFile) {
+      const encryption = await encryptionFile.async('string');
+      for (const block of encryption.match(/<(?:\w+:)?EncryptedData\b[\s\S]*?<\/(?:\w+:)?EncryptedData>/g) || []) {
+        const uri = block.match(/\bURI=["']([^"']+)["']/)?.[1];
+        const algorithm = block.match(/\bAlgorithm=["']([^"']+)["']/)?.[1];
+        if (uri && algorithm) fontAlgorithms.set(decodeURIComponent(uri), algorithm);
+      }
+      const opf = await zip.file((epub as any).opfPath)?.async('string');
+      const uniqueId = opf?.match(/\bunique-identifier=["']([^"']+)["']/)?.[1];
+      for (const tag of opf?.match(/<(?:\w+:)?identifier\b[^>]*>[\s\S]*?<\/(?:\w+:)?identifier>/g) || []) {
+        if (extractTagAttribute(tag, 'id') === uniqueId) packageIdentifier = decodeHtmlEntities(tag.replace(/<[^>]+>/g, '')).trim();
+      }
+    }
+    // Older EPUBs declare fonts as application/x-font-ttf. The parser only
+    // extracts modern font/* MIME types, so copy these bundled resources too.
+    for (const item of Object.values((epub as any).manifest || {}) as any[]) {
+      const href = typeof item?.href === 'string' ? item.href : '';
+      if (!/\.(ttf|otf|woff2?)$/i.test(href) || href.split('/').includes('..')) continue;
+      const entry = (epub as any).zip?.jsZip?.file(href);
+      if (entry) {
+        let data = await entry.async('nodebuffer');
+        const algorithm = fontAlgorithms.get(href);
+        if (algorithm && packageIdentifier) data = decodeEpubFont(data, algorithm, packageIdentifier);
+        await writeFile(path.join(this.parsedAssetDir, href.replace(/[\\/]/g, '_')), data);
+      }
+    }
 
     const epubMetadata = epub.getMetadata();
     const metadata: BookMetadata = {
@@ -538,7 +588,19 @@ class BookParserRunner {
         }
 
         const imageWidthByClassName = await this.buildImageWidthByClassName(chapterData.css || []);
-        const renderHtml = rewriteAssetReferencesToRelative(chapterData.html, this.parsedDir);
+        let renderHtml = rewriteAssetReferencesToRelative(chapterData.html, this.parsedDir);
+        const sourceHref = (epub as any).manifest?.[item.id]?.href;
+        const sourceFile = sourceHref ? (epub as any).zip?.jsZip?.file(sourceHref) : null;
+        if (sourceFile) {
+          const originalHtml = await sourceFile.async('string');
+          const bodyTag = originalHtml.match(/<body\b[^>]*>/i)?.[0];
+          const bodyClass = bodyTag ? extractTagAttribute(bodyTag, 'class') : undefined;
+          const bodyStyle = bodyTag ? extractTagAttribute(bodyTag, 'style') : undefined;
+          const escapeAttribute = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+          if (bodyClass || bodyStyle) {
+            renderHtml = `<div class="readbook-epub-body ${escapeAttribute(bodyClass || '')}"${bodyStyle ? ` style="${escapeAttribute(bodyStyle)}"` : ''}>${renderHtml}</div>`;
+          }
+        }
         const renderCssTexts = await this.loadRenderableCssTexts(chapterData.css || []);
         const contentBlocks = extractContentBlocksFromEpubHtml(chapterData.html, this.parsedDir, imageWidthByClassName);
         const content = contentBlocks
@@ -819,8 +881,13 @@ class BookParserRunner {
       try {
         const safePath = resolveChapterAssetPath(cssPart.href, this.parsedDir);
         if (!safePath) continue;
-        const cssContent = await readFile(path.join(this.parsedDir, safePath), 'utf-8');
-        cssTexts.push(rewriteAssetReferencesToRelative(cssContent, this.parsedDir));
+        // loadChapter rewrites the same CSS file on every chapter. Cache its
+        // first normalized form before already-absolute URLs are rewritten again.
+        if (!this.renderCssCache.has(safePath)) {
+          const cssContent = await readFile(path.join(this.parsedDir, safePath), 'utf-8');
+          this.renderCssCache.set(safePath, rewriteAssetReferencesToRelative(cssContent, this.parsedDir));
+        }
+        cssTexts.push(this.renderCssCache.get(safePath)!);
       } catch {
         continue;
       }

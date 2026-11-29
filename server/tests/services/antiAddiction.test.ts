@@ -35,6 +35,18 @@ describe('AntiAddictionService', () => {
     jest.useRealTimers();
   });
 
+  it('does not count an old eight-hour timezone error as actual reading', () => {
+    (query as jest.Mock).mockReturnValue([{
+      id: 'short-session',
+      start_time: '2026-04-18 10:20:00',
+      end_time: '2026-04-18 10:20:13',
+      duration_seconds: 28813,
+    }]);
+
+    expect(service.getTodayReadingMinutes(7)).toBe(0);
+    expect(service.canStartReading(7).allowed).toBe(true);
+  });
+
   it('resetDailyReading zeroes today total_minutes and bumps reset marker', () => {
     service.resetDailyReading(7);
 

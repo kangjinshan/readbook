@@ -64,6 +64,9 @@ tv-app/local.properties
 server/storage/originals/
 server/storage/parsed/
 server/storage/covers/
+server/storage/narration/
+__pycache__/
+*.pyc
 
 # Temporary files
 tmp/

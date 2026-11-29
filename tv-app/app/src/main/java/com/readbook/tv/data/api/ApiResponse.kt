@@ -2,6 +2,14 @@ package com.readbook.tv.data.api
 
 import com.google.gson.annotations.SerializedName
 
+data class NarrationCue(val wordIndex: Int, val startMs: Long, val endMs: Long)
+data class NarrationImageCue(val imageIndex: Int, val startMs: Long, val endMs: Long)
+data class NarrationChapter(val chapterIndex: Int, val sourceSha256: String,
+    val cues: List<NarrationCue> = emptyList(), val imageCues: List<NarrationImageCue> = emptyList())
+data class BookNarrationData(val available: Boolean = false, val schemaVersion: Int = 1,
+    val bookId: Long = 0, val audioUrl: String? = null, val audioSha256: String? = null,
+    val durationMs: Long = 0, val chapters: List<NarrationChapter> = emptyList())
+
 data class WordAudioData(val word: String, val audio: String, val mimeType: String, val audioSha256: String)
 
 data class WordLookupData(

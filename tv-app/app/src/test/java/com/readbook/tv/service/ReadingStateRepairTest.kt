@@ -7,7 +7,7 @@ import org.junit.Test
 class ReadingStateRepairTest {
 
     @Test
-    fun `clears stale daily limit when todays counter is below limit`() {
+    fun `clears daily limit only after its server recheck deadline`() {
         assertTrue(
             ReadingStateRepair.shouldClearStaleDailyLimit(
                 state = ReadingGateState.PolicyBlocked(
@@ -15,23 +15,21 @@ class ReadingStateRepairTest {
                     message = "今日阅读时长已达上限",
                     recheckAtEpochMillis = 1L
                 ),
-                todayReadingSeconds = 0L,
-                dailyLimitMinutes = 480
+                nowEpochMillis = 2L
             )
         )
     }
 
     @Test
-    fun `keeps daily limit lock when todays counter is still at limit`() {
+    fun `keeps same day server daily limit regardless of local reading counter`() {
         assertFalse(
             ReadingStateRepair.shouldClearStaleDailyLimit(
                 state = ReadingGateState.PolicyBlocked(
                     reason = LockReason.DAILY_LIMIT_EXCEEDED,
                     message = "今日阅读时长已达上限",
-                    recheckAtEpochMillis = 1L
+                    recheckAtEpochMillis = 200L
                 ),
-                todayReadingSeconds = 480 * 60L,
-                dailyLimitMinutes = 480
+                nowEpochMillis = 100L
             )
         )
     }
@@ -45,9 +43,16 @@ class ReadingStateRepairTest {
                     message = "当前为禁止阅读时段",
                     recheckAtEpochMillis = 1L
                 ),
-                todayReadingSeconds = 0L,
-                dailyLimitMinutes = 480
+                nowEpochMillis = 2L
             )
         )
+    }
+
+    @Test
+    fun `unknown server deadline cannot be cleared from local counters`() {
+        assertFalse(ReadingStateRepair.shouldClearStaleDailyLimit(
+            ReadingGateState.PolicyBlocked(LockReason.DAILY_LIMIT_EXCEEDED, "今日阅读时长已达上限", null),
+            nowEpochMillis = 100L
+        ))
     }
 }

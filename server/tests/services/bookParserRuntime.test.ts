@@ -2,10 +2,52 @@ import {
   extractContentBlocksFromEpubHtml,
   extractHeadingFromEpubHtml,
   extractStructuredTextFromEpubHtml,
-  findFallbackEpubCoverHref
+  findFallbackEpubCoverHref,
+  decodeEpubFont
 } from '../../src/services/bookParserRuntime';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { execFileSync } from 'child_process';
+const JSZip = require('jszip');
 
 describe('bookParserRuntime epub text extraction', () => {
+  it('decodes Adobe EPUB fonts while retaining bytes beyond the obfuscated header', () => {
+    const plain = Buffer.alloc(1200, 42); plain.write('OTTO');
+    const identifier = 'urn:uuid:12345678-1234-1234-1234-123456789abc';
+    const encoded = decodeEpubFont(plain, 'http://ns.adobe.com/pdf/enc#RC', identifier);
+    expect(encoded.subarray(1024)).toEqual(plain.subarray(1024));
+    expect(encoded.subarray(0,4)).not.toEqual(plain.subarray(0,4));
+    expect(decodeEpubFont(encoded, 'http://ns.adobe.com/pdf/enc#RC', identifier)).toEqual(plain);
+    expect(plain.toString('ascii',0,4)).toBe('OTTO');
+  });
+  it('retains shared font URLs across chapters and extracts legacy font MIME types', async () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'reader-epub-font-'));
+    try {
+      const zip = new JSZip();
+      zip.file('mimetype', 'application/epub+zip');
+      zip.file('META-INF/container.xml', '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
+      zip.file('book.opf', '<package version="2.0"><metadata><dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">Fixture</dc:title></metadata><manifest><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/><item id="two" href="two.xhtml" media-type="application/xhtml+xml"/><item id="style" href="style.css" media-type="text/css"/><item id="font" href="fonts/book.ttf" media-type="application/x-font-ttf"/></manifest><spine><itemref idref="one"/><itemref idref="two"/></spine></package>');
+      zip.file('style.css', '@font-face {font-family:Book;src:url(fonts/book.ttf)} body {font-family:Book}');
+      zip.file('fonts/book.ttf', Buffer.from('fixture-font'));
+      for (const name of ['one', 'two']) zip.file(name+'.xhtml', '<html><head><link href="style.css" rel="stylesheet" type="text/css"/></head><body class="publisher-body"><p>'+name+' story.</p></body></html>');
+      const original = path.join(temp, 'book.epub');
+      fs.writeFileSync(original, await zip.generateAsync({type:'nodebuffer'}));
+      const parsed = path.join(temp, 'parsed');
+      // Run the ESM EPUB dependency in a real Node process, outside Jest's VM.
+      const result = JSON.parse(execFileSync(process.execPath, [
+        '-r', 'ts-node/register/transpile-only', '-e',
+        'require(process.argv[1]).parseBookDirect(JSON.parse(process.argv[2])).then(value=>process.stdout.write(JSON.stringify(value)))',
+        path.resolve(__dirname, '../../src/services/bookParserRuntime.ts'),
+        JSON.stringify({bookId:1,format:'epub',originalPath:original,parsedDir:parsed,parseMode:'webview'})
+      ], {encoding:'utf8'}));
+      expect(result.chapters).toHaveLength(2);
+      expect(result.chapters[1].renderCssTexts).toEqual(result.chapters[0].renderCssTexts);
+      expect(result.chapters[1].renderCssTexts?.[0]).toContain('url(assets/fonts_book.ttf)');
+      expect(result.chapters[1].renderHtml).toContain('class="readbook-epub-body publisher-body"');
+      expect(fs.readFileSync(path.join(parsed,'assets/fonts_book.ttf'),'utf8')).toBe('fixture-font');
+    } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+  });
   it('preserves headings and paragraph boundaries from epub html', () => {
     const html = `
       <html>

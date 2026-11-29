@@ -34,6 +34,7 @@ import com.bumptech.glide.load.model.LazyHeaders
 import com.readbook.tv.ReadBookApp
 import com.readbook.tv.data.api.ApiClient
 import com.readbook.tv.data.api.WordLookupRequest
+import com.readbook.tv.data.api.BookNarrationData
 import com.readbook.tv.data.model.Bookmark
 import com.readbook.tv.data.model.Chapter
 import com.readbook.tv.data.model.ReaderContentBlocksJson
@@ -87,6 +88,21 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     private var lookupGeneration = 0
     private var lookupRequest: WordLookupRequest? = null
     private var lookupCanRetry = false
+    private val paginationScript by lazy { assets.open("reader-pagination.js").bufferedReader().use { it.readText() } }
+    private val narrationScript by lazy { assets.open("reader-narration.js").bufferedReader().use { it.readText() } }
+    private var narrationData: BookNarrationData? = null
+    private var narrationFile: File? = null
+    private var narrationJob: Job? = null
+    private var narrationResumeJob: Job? = null
+    private var narrationPlayer: ReaderNarrationPlayer? = null
+    private var narrationState = ReaderNarrationPlayer.State.PAUSED
+    private var narrationEnabled = true
+    private var narrationPage: NarrationPage? = null
+    private var narrationSources: Map<Int, String> = emptyMap()
+    private var narrationGeneration = 0
+    private var narrationStartedGeneration = -1
+    private var narrationResumePosition: Long? = null
+    private var narrationRange: NarrationRange? = null
     private val wordSelectionScript by lazy { assets.open("reader-word-selection.js").bufferedReader().use { it.readText() } }
 
     private var bookId: Long = 0
@@ -177,6 +193,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         val baseUrl: String,
         val html: String,
         val cssTexts: List<String>,
+        val lastChapterIndex: Int,
+        val chapterIndex: Int,
     )
 
     private var onHtmlLayoutReady: ((Int) -> Unit)? = null
@@ -220,6 +238,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         )
         binding = ActivityReaderBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        binding.remainingTimeText.bringToFront()
+        binding.narrationStatus.bringToFront()
         bookRepository = app.bookRepository
         preferenceManager = app.preferenceManager
         readingControlCoordinator = app.readingControlCoordinator
@@ -242,6 +262,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         binding.wordLookupPanel.setOnClickListener { if (lookupCanRetry) lookupRequest?.let { performWordLookup(it) } }
         binding.wordSelectionHint.setOnClickListener { startWordSelection() }
         loadBookmarks()
+        setupNarration()
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -264,6 +285,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     override fun onDestroy() {
+        narrationJob?.cancel()
+        narrationPlayer?.close()
         lookupJob?.cancel()
         wordAudioJob?.cancel()
         wordAudioPlayer?.close()
@@ -283,9 +306,11 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     override fun onResume() {
         super.onResume()
         ensureReadingAllowedOrExit()
+        playCurrentNarration(force = true)
     }
 
     override fun onStop() {
+        pauseNarration()
         wordAudioJob?.cancel()
         wordAudioPlayer?.stop()
         super.onStop()
@@ -305,6 +330,11 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY || event.keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+            if (event.action == KeyEvent.ACTION_UP) setNarrationEnabled(
+                if (event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY) true else if (event.keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) false else !narrationEnabled)
+            return true
+        }
         if (binding.wordLookupPanel.visibility == View.VISIBLE) {
             if (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_MENU) {
                 if (event.action == KeyEvent.ACTION_UP) dismissWordLookup()
@@ -696,6 +726,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     private suspend fun reloadCurrentChapterContent(keepCurrentProgress: Boolean) {
+        beginNarrationPage()
         binding.loadingIndicator.visibility = View.VISIBLE
 
         val chapterMeta = findChapterByServerPage(currentPage) ?: chapters.firstOrNull()
@@ -704,13 +735,41 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             return
         }
 
-        val chapterWithContent = withContext(Dispatchers.IO) {
+        val loadedChapter = withContext(Dispatchers.IO) {
             bookRepository.getChapterContent(bookId, chapterMeta.chapterIndex)
         }
 
-        if (chapterWithContent == null) {
+        if (loadedChapter == null) {
             showLoadError("missing_chapter_content")
             return
+        }
+        var chapterWithContent: Chapter = loadedChapter
+        narrationSources = loadedChapter.renderHtml?.let { mapOf(loadedChapter.chapterIndex to ReaderNarrationTimeline.sourceHash(it)) }.orEmpty()
+
+        // Some converted EPUBs put each printed page in its own spine file.
+        // Pair adjacent files so the TV still shows a facing-page spread.
+        var lastSourceChapter = chapterWithContent.chapterIndex
+        if (isSeparatePrintedPage(chapterWithContent)) {
+            val position = chapters.indexOfFirst { it.chapterIndex == chapterWithContent.chapterIndex }
+            val firstPosition = position - position % 2
+            val first = if (position == firstPosition) chapterWithContent else
+                bookRepository.getChapterContent(bookId, chapters[firstPosition].chapterIndex)
+            val second = chapters.getOrNull(firstPosition + 1)?.let {
+                if (it.chapterIndex == chapterWithContent.chapterIndex) chapterWithContent else
+                    bookRepository.getChapterContent(bookId, it.chapterIndex)
+            }
+            if (first != null && second != null && isSeparatePrintedPage(first) && isSeparatePrintedPage(second)) {
+                chapterWithContent = first.copy(
+                    endPage = second.endPage,
+                    content = first.content.orEmpty() + "\n" + second.content.orEmpty(),
+                    renderHtml = "<section data-reader-chapter=\"${first.chapterIndex}\">${first.renderHtml}</section><section data-reader-chapter=\"${second.chapterIndex}\" style=\"break-before:column\">${second.renderHtml}</section>",
+                    renderCssJson = ReaderRenderCssJson.encode((ReaderRenderCssJson.decode(first.renderCssJson) +
+                        ReaderRenderCssJson.decode(second.renderCssJson)).distinct())
+                )
+                lastSourceChapter = second.chapterIndex
+                narrationSources = mapOf(first.chapterIndex to ReaderNarrationTimeline.sourceHash(first.renderHtml.orEmpty()),
+                    second.chapterIndex to ReaderNarrationTimeline.sourceHash(second.renderHtml.orEmpty()))
+            }
         }
 
         val previousChapterIndex = currentChapter
@@ -719,7 +778,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         currentChapterMeta = chapterWithContent
         currentChapter = chapterWithContent.chapterIndex
 
-        val htmlDocument = buildHtmlChapterDocument(chapterWithContent)
+        val htmlDocument = buildHtmlChapterDocument(chapterWithContent, lastSourceChapter)
         if (htmlDocument != null) {
             val htmlPageCount = loadHtmlChapterIntoWebView(htmlDocument)
             if (htmlPageCount > 0) {
@@ -775,7 +834,10 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         binding.loadingIndicator.visibility = View.GONE
     }
 
-    private fun buildHtmlChapterDocument(chapter: Chapter): HtmlChapterDocument? {
+    private fun isSeparatePrintedPage(chapter: Chapter): Boolean =
+        chapter.renderHtml?.let { Regex("\\bmbp_pagebreak\\b").findAll(it).count() == 1 } == true
+
+    private fun buildHtmlChapterDocument(chapter: Chapter, lastChapterIndex: Int): HtmlChapterDocument? {
         val renderHtml = chapter.renderHtml?.takeIf { it.isNotBlank() } ?: return null
         val renderBaseUrl = chapter.renderBaseUrl?.takeIf { it.isNotBlank() } ?: return null
         val renderCssTexts = ReaderRenderCssJson.decode(chapter.renderCssJson)
@@ -784,11 +846,15 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             baseUrl = renderBaseUrl,
             html = renderHtml,
             cssTexts = renderCssTexts,
+            lastChapterIndex = lastChapterIndex,
+            chapterIndex = chapter.chapterIndex,
         )
     }
 
     private suspend fun loadHtmlChapterIntoWebView(document: HtmlChapterDocument): Int =
         suspendCancellableCoroutine { continuation ->
+            binding.nativeContentContainer.visibility = View.GONE
+            binding.chapterWebView.visibility = View.VISIBLE
             onHtmlLayoutReady = { pageCount ->
                 if (continuation.isActive) {
                     continuation.resume(pageCount)
@@ -821,6 +887,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             <html lang="zh-CN">
             <head>
               <meta charset="utf-8" />
+              <title>${android.text.TextUtils.htmlEncode(intent.getStringExtra(EXTRA_BOOK_TITLE).orEmpty())}</title>
               <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
               <style>
                 html, body {
@@ -861,10 +928,11 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                   overflow: hidden;
                 }
                 #chapter-content {
+                  visibility: hidden;
                   position: relative;
                   width: 100%;
                   height: 100%;
-                  padding: 6px 0;
+                  padding: 14px 0;
                   column-fill: auto;
                 }
                 #chapter-content,
@@ -880,7 +948,6 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                   height: auto;
                 }
                 #chapter-content img {
-                  display: block;
                   margin-left: auto;
                   margin-right: auto;
                   break-inside: avoid;
@@ -893,7 +960,6 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                 #chapter-content h4,
                 #chapter-content h5,
                 #chapter-content h6,
-                #chapter-content div,
                 #chapter-content figure,
                 #chapter-content ul,
                 #chapter-content ol,
@@ -905,134 +971,49 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                   padding-left: 30px;
                   padding-right: 30px;
                 }
+                #chapter-content .readbook-epub-body { break-inside: auto; }
               </style>
               $cssBlock
-              <script>
-                (function() {
-                  let currentViewportWidth = 1;
-                  let currentViewportHeight = 1;
-
-                  function waitForImages() {
-                    const images = Array.from(document.images || []);
-                    if (!images.length) {
-                      return Promise.resolve();
-                    }
-                    return Promise.all(images.map((image) => {
-                      if (image.complete) {
-                        return Promise.resolve();
-                      }
-                      return new Promise((resolve) => {
-                        image.addEventListener('load', resolve, { once: true });
-                        image.addEventListener('error', resolve, { once: true });
-                      });
-                    }));
-                  }
-
-                  function viewportWidth(scroller) {
-                    if (!scroller) {
-                      return 1;
-                    }
-                    return Math.max(scroller.getBoundingClientRect().width || scroller.clientWidth || 0, 1);
-                  }
-
-                  function viewportHeight(scroller) {
-                    if (!scroller) {
-                      return 1;
-                    }
-                    return Math.max(scroller.getBoundingClientRect().height || scroller.clientHeight || 0, 1);
-                  }
-
-                  function applyImageScale(content, pageWidth) {
-                    const images = Array.from(content.querySelectorAll('img'));
-                    const maxPageImageWidth = Math.max(pageWidth * 0.8, 1);
-                    images.forEach((img) => {
-                      img.style.width = '';
-                      img.style.height = '';
-                      img.style.maxWidth = '100%';
-                    });
-                    images.forEach((img) => {
-                      const baseWidth = img.getBoundingClientRect().width || img.width || 0;
-                      const naturalWidth = img.naturalWidth || 0;
-                      const naturalHeight = img.naturalHeight || 0;
-                      if (baseWidth > 0) {
-                        let targetWidth = Math.max(baseWidth * 0.8, 1);
-                        if (naturalWidth > pageWidth) {
-                          targetWidth = Math.min(targetWidth, maxPageImageWidth);
-                        }
-                        if (naturalWidth > 0 && naturalHeight > 0) {
-                          const projectedHeight = targetWidth * naturalHeight / naturalWidth;
-                          const maxImageHeight = currentViewportHeight * 0.9;
-                          if (projectedHeight > maxImageHeight) {
-                            targetWidth = maxImageHeight * naturalWidth / naturalHeight;
-                          }
-                        }
-                        img.style.width = targetWidth + 'px';
-                        img.style.height = 'auto';
-                        img.style.maxWidth = 'none';
-                        img.style.maxHeight = (currentViewportHeight * 0.9) + 'px';
-                      }
-                    });
-                  }
-
-                  function layoutContent() {
-                    const scroller = document.getElementById('page-scroll');
-                    const content = document.getElementById('chapter-content');
-                    if (!scroller || !content) {
-                      currentViewportWidth = 1;
-                      currentViewportHeight = 1;
-                      return 1;
-                    }
-
-                    currentViewportWidth = viewportWidth(scroller);
-                    currentViewportHeight = viewportHeight(scroller);
-                    const singlePageWidth = Math.max(currentViewportWidth / 2, 1);
-                    const spreadWidth = currentViewportWidth;
-
-                    content.style.width = spreadWidth + 'px';
-                    content.style.minWidth = spreadWidth + 'px';
-                    content.style.height = currentViewportHeight + 'px';
-                    content.style.columnWidth = singlePageWidth + 'px';
-                    content.style.columnGap = '0px';
-                    applyImageScale(content, singlePageWidth);
-
-                    const spreadCount = Math.max(1, Math.ceil((content.scrollWidth + 1) / spreadWidth));
-                    return Number.isFinite(spreadCount) ? spreadCount : 1;
-                  }
-
-                  window.__readbookShowPage = function(index, totalSlots) {
-                    const scroller = document.getElementById('page-scroll');
-                    const pageCount = layoutContent();
-                    const slotCount = Math.max(totalSlots || pageCount, 1);
-                    const safeIndex = Math.max(0, Math.min(index, slotCount - 1));
-                    if (scroller) {
-                      scroller.scrollLeft = safeIndex * currentViewportWidth;
-                      scroller.scrollTop = 0;
-                    }
-                    return safeIndex;
-                  };
-
-                  window.__readbookWaitForReady = function() {
-                    waitForImages()
-                      .then(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-                      .then(() => {
-                        const pageCount = layoutContent();
-                        if (window.ReadBookBridge && window.ReadBookBridge.onLayoutReady) {
-                          window.ReadBookBridge.onLayoutReady(String(pageCount));
-                        }
-                      });
-                  };
-                  window.addEventListener('resize', function() {
-                    layoutContent();
-                  });
-                })();
-              </script>
+              <style>
+                html, body { margin: 0 !important; padding: 0 !important; }
+                body.readbook-publisher { font-size: ${preferenceManager.fontSize.dp / 1.9}px !important; }
+                #page-stage { background: #fff; color: #171717; }
+                #page-scroll { top: 28px; bottom: 14px; }
+                .readbook-publisher #page-scroll, .readbook-fixed #page-scroll { top: 0; bottom: 0; }
+                .readbook-fixed #chapter-content p { padding: 0; }
+                #reader-book-title {
+                  z-index: 1;
+                  display: block; position: absolute; top: 12px; left: 140px; right: 140px;
+                  color: #777; text-align: center; font: 600 12px sans-serif; pointer-events: none;
+                }
+                #chapter-content .readbook-publisher-page {
+                  flex: 0 0 auto; padding: 36px 30px 22px; overflow: hidden;
+                }
+                #chapter-content .readbook-publisher-inner { height: 100%; }
+                #chapter-content .readbook-publisher-inner > * { break-before: auto; break-after: auto; }
+                #chapter-content .readbook-publisher-inner p { padding: 0; }
+                #chapter-content .readbook-illustration {
+                  display: flex; align-items: center; justify-content: center;
+                  margin: 0 0 10px; padding: 0; overflow: hidden;
+                }
+                #chapter-content .readbook-illustration > * {
+                  margin: 0 !important; padding: 0 !important; height: 100%; max-width: 100%;
+                  display: flex; align-items: center; justify-content: center;
+                }
+                #chapter-content .readbook-illustration img {
+                  width: auto; height: auto; max-width: 100%; max-height: 100%; object-fit: contain;
+                }
+              </style>
+              <script>$paginationScript</script>
               <script>$wordSelectionScript</script>
+              <script>$narrationScript</script>
             </head>
             <body>
               <div id="page-stage">
+                <div id="reader-book-title">${android.text.TextUtils.htmlEncode(intent.getStringExtra(EXTRA_BOOK_TITLE).orEmpty())}</div>
                 <div id="page-shell">
                   <div id="page-scroll">
-                    <div id="chapter-content">${document.html}</div>
+                    <div id="chapter-content" data-reader-chapter="${document.chapterIndex}">${document.html}</div>
                   </div>
                 </div>
               </div>
@@ -1125,7 +1106,9 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                     }
                 }
                 is ReaderLayoutBlock.Image -> {
-                    val imageMetrics = computeImageMetrics(block, availableWidth)
+                    val imageMetrics = ReaderImageSize.fit(
+                        block.width, block.height, availableWidth, availableHeight, block.widthPercent
+                    )
                     val element = PageElement.Image(
                         assetUrl = block.assetUrl,
                         alt = block.alt,
@@ -1290,19 +1273,6 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         )
     }
 
-    private fun computeImageMetrics(block: ReaderLayoutBlock.Image, availableWidth: Int): Pair<Int, Int> {
-        val widthPercent = (block.widthPercent ?: 95f).coerceIn(20f, 100f)
-        val displayWidth = (availableWidth * (widthPercent / 100f)).roundToInt().coerceAtLeast(dpToPx(120))
-        val displayHeight = when {
-            block.width != null && block.height != null && block.width > 0 && block.height > 0 -> {
-                (displayWidth.toFloat() * block.height.toFloat() / block.width.toFloat()).roundToInt()
-            }
-            else -> (displayWidth * 0.68f).roundToInt()
-        }.coerceAtLeast(dpToPx(80))
-
-        return displayWidth to displayHeight
-    }
-
     private fun dpToPx(value: Int): Int =
         TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
@@ -1349,6 +1319,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         }
 
     private fun renderCurrentPage() {
+        beginNarrationPage()
         val chapterMeta = currentChapterMeta
         if (chapterMeta == null) {
             showLoadError("render_slice_missing")
@@ -1386,7 +1357,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     private fun showNativeContent(content: ReaderPage) {
-        dismissWordLookup()
+        dismissWordLookup(resumeNarration = false)
         stopWordSelection()
         nativeWords.clear()
         binding.contentText.visibility = View.GONE
@@ -1436,14 +1407,26 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     private fun showHtmlContent(pageIndex: Int) {
-        dismissWordLookup()
+        dismissWordLookup(resumeNarration = false)
         stopWordSelection()
         binding.nativeContentContainer.visibility = View.GONE
         binding.chapterWebView.visibility = View.VISIBLE
+        val epoch = narrationGeneration
         binding.chapterWebView.evaluateJavascript(
-            "(function(){ return window.__readbookShowPage ? window.__readbookShowPage(${pageIndex.coerceAtLeast(0)}, ${currentHtmlPageCount.coerceAtLeast(1)}) : 0; })();",
-            null
-        )
+            "(function(){ if(window.__readbookShowPage) window.__readbookShowPage(${pageIndex.coerceAtLeast(0)}, ${currentHtmlPageCount.coerceAtLeast(1)}); return window.__readbookNarrationPage ? window.__readbookNarrationPage() : null; })();"
+        ) { result ->
+            if (epoch != narrationGeneration || isFinishing) return@evaluateJavascript
+            narrationPage = runCatching {
+                val json = JSONObject(result)
+                fun keys(name: String): List<NarrationKey> {
+                    val values = json.getJSONArray(name)
+                    require(values.length() <= 5000)
+                    return (0 until values.length()).map { val pair = values.getJSONArray(it); NarrationKey(pair.getInt(0), pair.getInt(1)) }
+                }
+                NarrationPage(keys("words"), keys("images"))
+            }.getOrNull()
+            playCurrentNarration()
+        }
     }
 
     private fun buildApproximatePagePreview(chapter: Chapter, pageIndex: Int, pageCount: Int): String {
@@ -1522,7 +1505,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             return
         }
 
-        val nextChapter = chapters.firstOrNull { it.chapterIndex > currentChapter }
+        val lastChapter = currentHtmlChapter?.lastChapterIndex ?: currentChapter
+        val nextChapter = chapters.firstOrNull { it.chapterIndex > lastChapter }
         if (nextChapter != null) {
             currentPage = nextChapter.startPage
             currentLocalPageIndex = 0
@@ -1573,6 +1557,115 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         binding.menuPanel.visibility = View.GONE
         menuHandler.removeCallbacks(menuHideRunnable)
         binding.root.requestFocus()
+    }
+
+    private fun setupNarration() {
+        narrationEnabled = getSharedPreferences("reader_narration", MODE_PRIVATE).getBoolean("enabled", true)
+        binding.narrationToggle.setOnClickListener { setNarrationEnabled(!narrationEnabled); restartMenuAutoHide() }
+        binding.narrationReplay.setOnClickListener { setNarrationEnabled(true); restartMenuAutoHide() }
+        binding.narrationStatus.setOnClickListener {
+            if (narrationEnabled && narrationState == ReaderNarrationPlayer.State.PLAYING) setNarrationEnabled(false)
+            else setNarrationEnabled(true)
+        }
+        binding.narrationToggle.text = if (narrationEnabled) "关闭自动朗读" else "开启自动朗读"
+        startNarrationLoading()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                SyncService.authorizedSessionBook.collect { authorizedBook ->
+                    if (authorizedBook == bookId) playCurrentNarration()
+                    else { narrationPlayer?.stop(); narrationStartedGeneration = -1 }
+                }
+            }
+        }
+    }
+
+    private fun startNarrationLoading() {
+        if (narrationJob?.isActive == true) return
+        narrationJob = lifecycleScope.launch {
+            try {
+                val data = narrationData ?: bookRepository.getNarration(bookId)
+                narrationData = data
+                if (data == null) {
+                    binding.narrationStatus.visibility = View.GONE
+                    binding.narrationReplay.isEnabled = false
+                    return@launch
+                }
+                binding.narrationReplay.isEnabled = true
+                binding.narrationStatus.visibility = View.VISIBLE
+                if (!narrationEnabled) { binding.narrationStatus.text = "自动朗读已关闭"; return@launch }
+                binding.narrationStatus.text = "正在加载朗读…"
+                narrationFile = ReaderNarrationAssets(this@ReaderActivity).load(bookId, data)
+                playCurrentNarration()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                if (narrationData != null) {
+                    narrationState = ReaderNarrationPlayer.State.ERROR
+                    binding.narrationStatus.text = "朗读暂不可用 · 点击重试"
+                }
+            }
+        }
+    }
+
+    private fun setNarrationEnabled(enabled: Boolean) {
+        narrationResumeJob?.cancel()
+        narrationEnabled = enabled
+        getSharedPreferences("reader_narration", MODE_PRIVATE).edit().putBoolean("enabled", enabled).apply()
+        binding.narrationToggle.text = if (enabled) "关闭自动朗读" else "开启自动朗读"
+        narrationResumePosition = null
+        if (!enabled) {
+            narrationPlayer?.stop(); narrationStartedGeneration = -1
+            narrationState = ReaderNarrationPlayer.State.PAUSED
+            binding.narrationStatus.text = "自动朗读已关闭"
+        } else if (narrationFile == null) startNarrationLoading()
+        else playCurrentNarration(force = true)
+    }
+
+    private fun beginNarrationPage() {
+        narrationResumeJob?.cancel()
+        narrationGeneration++; narrationStartedGeneration = -1
+        narrationPlayer?.stop(); narrationPage = null; narrationRange = null; narrationResumePosition = null
+        if (narrationData != null && narrationEnabled) binding.narrationStatus.text = "正在准备朗读…"
+    }
+
+    private fun pauseNarration() {
+        narrationResumeJob?.cancel()
+        narrationRange?.let { range ->
+            narrationResumePosition = (narrationPlayer?.positionMs ?: range.startMs).coerceIn(range.startMs, range.endMs)
+        }
+        narrationPlayer?.stop(); narrationStartedGeneration = -1
+        narrationState = ReaderNarrationPlayer.State.PAUSED
+        if (narrationData != null && narrationEnabled) binding.narrationStatus.text = "朗读已暂停"
+    }
+
+    private fun playCurrentNarration(force: Boolean = false) {
+        val data = narrationData ?: return
+        if (!narrationEnabled || isFinishing || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+            SyncService.authorizedSessionBook.value != bookId ||
+            binding.wordLookupPanel.visibility == View.VISIBLE || !ReadingGateGuards.canEnterReader(readingControlCoordinator.currentState())) return
+        val page = narrationPage ?: return
+        val range = runCatching { ReaderNarrationTimeline.range(data, page, narrationSources) }.getOrNull()
+        narrationRange = range
+        if (range == null) { binding.narrationStatus.text = "本页无对应朗读"; return }
+        val file = narrationFile ?: return
+        if (!force && narrationStartedGeneration == narrationGeneration) return
+        val resumeAt = narrationResumePosition
+        if (resumeAt != null && resumeAt >= range.endMs) {
+            narrationState = ReaderNarrationPlayer.State.COMPLETE; binding.narrationStatus.text = "本页已读完 · 点击重播"; return
+        }
+        val actual = range.copy(startMs = resumeAt?.coerceIn(range.startMs, range.endMs - 1) ?: range.startMs)
+        narrationResumePosition = null
+        narrationStartedGeneration = narrationGeneration
+        val player = narrationPlayer ?: ReaderNarrationPlayer(this) { state ->
+            narrationState = state
+            binding.narrationStatus.text = when (state) {
+                ReaderNarrationPlayer.State.LOADING -> "正在准备朗读…"
+                ReaderNarrationPlayer.State.PLAYING -> "朗读中 · 点击暂停"
+                ReaderNarrationPlayer.State.COMPLETE -> "本页已读完 · 点击重播"
+                ReaderNarrationPlayer.State.PAUSED -> "朗读已暂停 · 点击播放"
+                ReaderNarrationPlayer.State.ERROR -> "朗读暂不可用 · 点击重试"
+            }
+        }.also { narrationPlayer = it }
+        player.play(file, actual)
     }
 
     private fun loadBookmarks() {
@@ -1692,6 +1785,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             .putInt("book_${bookId}_server_page", currentPage)
             .putInt("book_${bookId}_chapter", chapterMeta.chapterIndex)
             .putInt("book_${bookId}_local_page", currentLocalPageIndex)
+            .putString("book_${bookId}_render_mode", activeRenderMode.name)
             .apply()
     }
 
@@ -1700,6 +1794,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         val savedServerPage = preferences.getInt("book_${bookId}_server_page", -1)
         val savedChapter = preferences.getInt("book_${bookId}_chapter", -1)
         val savedLocalPage = preferences.getInt("book_${bookId}_local_page", -1)
+        val savedRenderMode = preferences.getString("book_${bookId}_render_mode", ReaderRenderMode.NATIVE.name)
+        if (savedRenderMode != activeRenderMode.name) return false
         if (savedServerPage != currentPage || savedChapter != chapter.chapterIndex || savedLocalPage < 0) {
             return false
         }
@@ -1742,6 +1838,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         if (ReadingGateGuards.canEnterReader(state)) return
 
         isNavigatingToLock = true
+        narrationPlayer?.stop()
         lifecycleScope.launch {
             if (RestAutoBookmark.shouldCreateFor(state) && hasLoadedProgressState) {
                 runCatching {
@@ -1857,6 +1954,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     private fun performWordLookup(request: WordLookupRequest) {
+        pauseNarration()
         lookupJob?.cancel()
         wordAudioJob?.cancel()
         wordAudioPlayer?.stop()
@@ -1886,7 +1984,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         }
     }
 
-    private fun dismissWordLookup() {
+    private fun dismissWordLookup(resumeNarration: Boolean = true) {
+        val wasVisible = binding.wordLookupPanel.visibility == View.VISIBLE
         val started = SystemClock.uptimeMillis()
         ++lookupGeneration
         binding.wordLookupPanel.visibility = View.GONE
@@ -1895,6 +1994,14 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         wordAudioPlayer?.stop()
         lookupRequest = null
         binding.root.requestFocus()
+        if (wasVisible && resumeNarration) {
+            val epoch = narrationGeneration
+            narrationResumeJob?.cancel()
+            narrationResumeJob = lifecycleScope.launch {
+                kotlinx.coroutines.delay(180)
+                if (epoch == narrationGeneration) playCurrentNarration(force = true)
+            }
+        }
         if (com.readbook.tv.BuildConfig.DEBUG) Log.i("ReaderInputTiming", "popup dismissed elapsed=${SystemClock.uptimeMillis() - started}")
     }
 
@@ -1945,6 +2052,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             hideMenu()
             return true
         }
+        narrationPlayer?.stop()
         finish()
         return true
     }
