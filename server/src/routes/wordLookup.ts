@@ -7,6 +7,12 @@ import { error, success } from '../utils/response';
 import { createHash } from 'crypto';
 
 const router = Router();
+const englishWord = "[A-Za-z]+(?:['’-][A-Za-z]+)*";
+const readingTerm = new RegExp(`^${englishWord}(?:[ \\t\\n\\r\\u00a0]+${englishWord}){0,5}$`);
+
+function validTerm(word: unknown): word is string {
+  return typeof word === 'string' && word.length <= 64 && readingTerm.test(word);
+}
 
 function wordlearningRequest(payload: Record<string, unknown>) {
   const url = new URL(config.wordlearning.apiUrl);
@@ -23,8 +29,7 @@ function wordlearningRequest(payload: Record<string, unknown>) {
 router.post('/word-audio', deviceAuth, requireDeviceBound, asyncHandler(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const { bookId, word } = req.body;
-  if (!Number.isSafeInteger(bookId) || bookId < 1 || typeof word !== 'string' || word.length > 64 ||
-      !/^[A-Za-z]+(?:['’-][A-Za-z]+)*$/.test(word)) {
+  if (!Number.isSafeInteger(bookId) || bookId < 1 || !validTerm(word)) {
     error(res, ErrorCodes.PARAM_ERROR); return;
   }
   const book = queryOne(`SELECT b.id FROM books b JOIN book_assignments ba ON ba.book_id=b.id
@@ -51,11 +56,11 @@ router.post('/word-lookup', deviceAuth, requireDeviceBound, asyncHandler(async (
   res.setHeader('Cache-Control', 'no-store');
   const { bookId, pageNumber, word, context, selectionStart, requestId } = req.body;
   if (!Number.isSafeInteger(bookId) || bookId < 1 || !Number.isSafeInteger(pageNumber) || pageNumber < 1 ||
-      typeof word !== 'string' || word.length > 64 || !/^[A-Za-z]+(?:['’-][A-Za-z]+)*$/.test(word) ||
+      !validTerm(word) ||
       typeof context !== 'string' || context.length > 600 || !Number.isInteger(selectionStart) ||
       selectionStart < 0 || context.slice(selectionStart, selectionStart + word.length) !== word ||
       typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{16,80}$/.test(requestId)) {
-    error(res, ErrorCodes.PARAM_ERROR, '请选择原文中的英文单词');
+    error(res, ErrorCodes.PARAM_ERROR, '请选择原文中的英文单词或词组');
     return;
   }
   const book = queryOne(`SELECT b.title FROM books b JOIN book_assignments ba ON ba.book_id=b.id

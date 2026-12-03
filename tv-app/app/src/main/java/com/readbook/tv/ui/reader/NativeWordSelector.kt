@@ -12,7 +12,7 @@ import android.view.ViewConfiguration
 import android.widget.TextView
 import kotlin.math.abs
 
-class NativeWordSelector(private val onSelected: (ReaderWordSelection) -> Unit) {
+class NativeWordSelector(private val phrases: ReaderPhrases, private val onSelected: (ReaderWordSelection) -> Unit) {
     private data class Token(val view: TextView, val range: IntRange, val text: String)
     private val tokens = mutableListOf<Token>()
     private var selected = -1
@@ -34,41 +34,48 @@ class NativeWordSelector(private val onSelected: (ReaderWordSelection) -> Unit) 
     @SuppressLint("ClickableViewAccessibility")
     fun bind(view: TextView, text: String) {
         val first = tokens.size
-        val ranges = ReaderWords.ranges(text)
+        val ranges = phrases.selectionRanges(text)
         tokens += ranges.map { Token(view, it, text) }
         val slop = ViewConfiguration.get(view.context).scaledTouchSlop
         var downIndex = -1
         var downX = 0f
         var downY = 0f
-        view.setOnTouchListener { _, event ->
-            fun hit(): Int {
-                val layout = view.layout ?: return -1
-                val x = event.x - view.totalPaddingLeft + view.scrollX
-                val y = event.y - view.totalPaddingTop + view.scrollY
-                if (y < 0 || y >= layout.height) return -1
-                val line = layout.getLineForVertical(y.toInt())
-                if (x < layout.getLineLeft(line) || x >= layout.getLineRight(line)) return -1
-                val offset = layout.getOffsetForHorizontal(line, x)
-                val index = ranges.indexOfFirst { range ->
-                    val start = maxOf(range.first, layout.getLineStart(line))
-                    val end = minOf(range.last + 1, layout.getLineEnd(line))
-                    val right = if (layout.getLineForOffset(end) != line) layout.getLineRight(line) else layout.getPrimaryHorizontal(end)
-                    start < end && offset in start..end &&
-                        x >= layout.getPrimaryHorizontal(start) && x < right
-                }
-                return if (index < 0) -1 else first + index
+        fun hit(event: MotionEvent): Int {
+            val layout = view.layout ?: return -1
+            val x = event.x - view.totalPaddingLeft + view.scrollX
+            val y = event.y - view.totalPaddingTop + view.scrollY
+            if (y < 0 || y >= layout.height) return -1
+            val line = layout.getLineForVertical(y.toInt())
+            if (x < layout.getLineLeft(line) || x >= layout.getLineRight(line)) return -1
+            val offset = layout.getOffsetForHorizontal(line, x)
+            val index = ranges.indexOfFirst { range ->
+                val start = maxOf(range.first, layout.getLineStart(line))
+                val end = minOf(range.last + 1, layout.getLineEnd(line))
+                val right = if (layout.getLineForOffset(end) != line) layout.getLineRight(line) else layout.getPrimaryHorizontal(end)
+                start < end && offset in start..end &&
+                    x >= layout.getPrimaryHorizontal(start) && x < right
             }
+            return if (index < 0) -1 else first + index
+        }
+        view.setOnHoverListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_HOVER_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_ENTER) {
+                val index = hit(event)
+                if (index >= 0 && selected != index) highlight(index)
+            }
+            false
+        }
+        view.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     if (event.isFromSource(InputDevice.SOURCE_MOUSE) &&
                         event.buttonState and MotionEvent.BUTTON_PRIMARY == 0) return@setOnTouchListener false
-                    downIndex = hit(); downX = event.x; downY = event.y
+                    downIndex = hit(event); downX = event.x; downY = event.y
                     downIndex >= 0
                 }
                 MotionEvent.ACTION_UP -> {
                     val candidate = downIndex
                     downIndex = -1
-                    if (candidate >= 0 && hit() == candidate && abs(event.x - downX) < slop && abs(event.y - downY) < slop) {
+                    if (candidate >= 0 && hit(event) == candidate && abs(event.x - downX) < slop && abs(event.y - downY) < slop) {
                         highlight(candidate)
                         view.performClick()
                         confirm()

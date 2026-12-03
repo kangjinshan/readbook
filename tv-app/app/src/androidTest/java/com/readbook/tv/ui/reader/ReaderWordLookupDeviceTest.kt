@@ -2,12 +2,16 @@ package com.readbook.tv.ui.reader
 
 import android.content.Intent
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Build
 import android.os.SystemClock
 import android.os.Looper
 import android.text.Spanned
 import android.text.style.BackgroundColorSpan
+import android.util.TypedValue
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -15,6 +19,7 @@ import android.view.View
 import android.webkit.WebView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.readbook.tv.BuildConfig
@@ -96,6 +101,16 @@ class ReaderWordLookupDeviceTest {
         scenario.onActivity { it.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,code));it.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP,code)) }
     }
 
+    private fun pronunciationActive(audio: AudioManager): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return audio.isMusicActive
+        // STREAM_MUSIC also carries system sounds on TV. Observe the attributes
+        // used by ReaderWordAudioPlayer so another track cannot pass or fail this check.
+        return audio.activePlaybackConfigurations.any {
+            it.audioAttributes.usage == AudioAttributes.USAGE_MEDIA &&
+                it.audioAttributes.contentType == AudioAttributes.CONTENT_TYPE_SPEECH
+        }
+    }
+
     private fun screenshot(name: String) {
         instrumentation.waitForIdleSync()
         Thread.sleep(250)
@@ -166,6 +181,115 @@ class ReaderWordLookupDeviceTest {
         }
     }
 
+    @Test fun definitionsFitTheCardAndRecoverTheirSizeWhenSwitchingWords() {
+        val passage = "An apple fell from the tree.\n\nThe plane will take off soon.\n\nThey cleared up the misunderstandings."
+        launch(false, passage).use { scenario ->
+            waitFor(scenario) { it.findViewById<LinearLayout>(R.id.pageContentStack).childCount > 0 }
+            fun lookup(word: String, marker: String) {
+                nativeClick(scenario, word)
+                waitFor(scenario) { activity ->
+                    val meaning = activity.findViewById<TextView>(R.id.lookupMeaning)
+                    meaning.text.contains(marker) && !activity.findViewById<View>(R.id.wordLookupPanel).isLayoutRequested &&
+                        meaning.layout != null && !meaning.isLayoutRequested
+                }
+            }
+            fun visibleInCard(activity: ReaderActivity, text: TextView) {
+                val panel = activity.findViewById<LinearLayout>(R.id.wordLookupPanel)
+                val rect = Rect(0, 0, text.width, text.height)
+                panel.offsetDescendantRectToMyCoords(text, rect)
+                assertTrue("Text outside padded card: ${rect.toShortString()} in ${panel.width}x${panel.height}",
+                    rect.left >= panel.paddingLeft && rect.top >= panel.paddingTop &&
+                        rect.right <= panel.width - panel.paddingRight && rect.bottom <= panel.height - panel.paddingBottom)
+                assertEquals(text.length(), text.layout.getLineEnd(text.lineCount - 1))
+                assertEquals(0, text.layout.getEllipsisCount(text.lineCount - 1))
+            }
+            var shortSize = 0f
+            var titleSize = 0f
+            lookup("apple", "苹果")
+            scenario.onActivity { activity ->
+                val meaning = activity.findViewById<TextView>(R.id.lookupMeaning)
+                shortSize = meaning.textSize
+                titleSize = activity.findViewById<TextView>(R.id.lookupWord).textSize
+                visibleInCard(activity, meaning)
+            }
+            screenshot("definition-short")
+            lookup("off", "⑤ 请假")
+            scenario.onActivity { activity ->
+                val meaning = activity.findViewById<TextView>(R.id.lookupMeaning)
+                assertTrue("Multi-sense definition must shrink from $shortSize to fit", meaning.textSize < shortSize)
+                assertFalse(activity.findViewById<View>(R.id.lookupScroll).canScrollVertically(1))
+                visibleInCard(activity, meaning)
+            }
+            screenshot("definition-multiple-senses")
+            lookup("misunderstandings", "40. ")
+            scenario.onActivity { activity ->
+                val scroll = activity.findViewById<ReaderDefinitionScrollView>(R.id.lookupScroll)
+                val word = activity.findViewById<TextView>(R.id.lookupWord)
+                val meaning = activity.findViewById<TextView>(R.id.lookupMeaning)
+                assertTrue(word.textSize < titleSize)
+                visibleInCard(activity, word)
+                assertEquals(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 16f, activity.resources.displayMetrics),
+                    meaning.textSize, 0.01f)
+                assertTrue(scroll.canScrollVertically(1))
+                scroll.scrollTo(0, scroll.getChildAt(0).height)
+                assertFalse(scroll.canScrollVertically(1))
+                val rect = Rect()
+                assertTrue(meaning.getLocalVisibleRect(rect))
+                assertEquals(meaning.height, rect.bottom)
+            }
+            lookup("apple", "苹果")
+            scenario.onActivity { activity ->
+                assertEquals(shortSize, activity.findViewById<TextView>(R.id.lookupMeaning).textSize, 0.01f)
+                assertEquals(titleSize, activity.findViewById<TextView>(R.id.lookupWord).textSize, 0.01f)
+                assertEquals(0, activity.findViewById<View>(R.id.lookupScroll).scrollY)
+            }
+        }
+    }
+
+    @Test fun anOpenDefinitionRefitsWhenTheCardBoundsChange() {
+        launch(false, "The plane will take off soon.").use { scenario ->
+            waitFor(scenario) { it.findViewById<LinearLayout>(R.id.pageContentStack).childCount > 0 }
+            nativeClick(scenario, "off")
+            waitFor(scenario) { it.findViewById<TextView>(R.id.lookupMeaning).text.contains("⑤ 请假") }
+            var originalWidth = 0
+            var originalHeight = 0
+            var originalFont = 0f
+            fun resize(px: Int) = scenario.onActivity { activity ->
+                val panel = activity.findViewById<View>(R.id.wordLookupPanel)
+                val params = panel.layoutParams as ConstraintLayout.LayoutParams
+                params.matchConstraintMaxWidth = px
+                panel.layoutParams = params
+            }
+            scenario.onActivity { activity ->
+                originalWidth = activity.findViewById<View>(R.id.wordLookupPanel).width
+                originalHeight = activity.findViewById<View>(R.id.wordLookupPanel).height
+                originalFont = activity.findViewById<TextView>(R.id.lookupMeaning).textSize
+            }
+            resize(originalWidth * 2 / 3)
+            waitFor(scenario) { it.findViewById<View>(R.id.wordLookupPanel).width < originalWidth }
+            scenario.onActivity { activity ->
+                assertTrue(activity.findViewById<TextView>(R.id.lookupMeaning).textSize <= originalFont)
+                assertTrue(activity.findViewById<View>(R.id.lookupScroll).canScrollVertically(1))
+            }
+            resize(originalWidth)
+            waitFor(scenario) { it.findViewById<View>(R.id.wordLookupPanel).width == originalWidth }
+            scenario.onActivity { activity ->
+                assertEquals(originalFont, activity.findViewById<TextView>(R.id.lookupMeaning).textSize, 0.01f)
+                val panel = activity.findViewById<View>(R.id.wordLookupPanel)
+                val params = panel.layoutParams as ConstraintLayout.LayoutParams
+                params.topMargin = (panel.parent as View).height - params.bottomMargin - originalHeight / 2
+                panel.layoutParams = params
+            }
+            waitFor(scenario) { it.findViewById<View>(R.id.wordLookupPanel).height <= originalHeight / 2 + 1 }
+            scenario.onActivity { activity ->
+                val scroll = activity.findViewById<ReaderDefinitionScrollView>(R.id.lookupScroll)
+                val panel = activity.findViewById<View>(R.id.wordLookupPanel)
+                assertTrue(scroll.height <= panel.height - panel.paddingTop - panel.paddingBottom)
+                assertTrue(scroll.canScrollVertically(1))
+            }
+        }
+    }
+
     private fun js(scenario: ActivityScenario<ReaderActivity>, script: String): String {
         val latch=CountDownLatch(1);var result="null"
         scenario.onActivity { it.findViewById<WebView>(R.id.chapterWebView).evaluateJavascript(script) { value -> result=value;latch.countDown() } }
@@ -183,6 +307,52 @@ class ReaderWordLookupDeviceTest {
             }
         }
         return selected
+    }
+
+    @Test fun nativePhraseIsOneStopForArrowsAndClickingTheSecondWord() {
+        launch(false, "beta\n\nice cream today").use { scenario ->
+            waitFor(scenario) { it.findViewById<LinearLayout>(R.id.pageContentStack).childCount > 0 }
+            key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+            key(scenario, KeyEvent.KEYCODE_DPAD_DOWN)
+            assertEquals("ice cream", nativeSelectedWord(scenario))
+            key(scenario, KeyEvent.KEYCODE_DPAD_RIGHT)
+            assertEquals("today", nativeSelectedWord(scenario))
+            key(scenario, KeyEvent.KEYCODE_DPAD_LEFT)
+            assertEquals("ice cream", nativeSelectedWord(scenario))
+            screenshot("phrase-native")
+            nativeClick(scenario, "cream")
+            waitFor(scenario) { it.findViewById<TextView>(R.id.lookupMeaning).text.toString() == "冰淇淋" }
+            if (InstrumentationRegistry.getArguments().getString("audio") == "true") {
+                val audio = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                waitFor(scenario) { pronunciationActive(audio) }
+            }
+        }
+    }
+
+    @Test fun epubPhraseAcrossInlineTagsIsOneStopAndKeepsNarrationIndices() {
+        launch(true, htmlMarkup = "<p>beta</p><p><em>in</em> <b>front</b> of me</p>").use { scenario ->
+            val deadline = SystemClock.uptimeMillis() + 12000
+            while (js(scenario, "!!document.querySelector('[data-narration-word]')") != "true" &&
+                SystemClock.uptimeMillis() < deadline) Thread.sleep(60)
+            fun selected() = js(scenario, "Array.from(document.querySelectorAll('.readbook-word'))" +
+                ".filter(n => n.style.backgroundColor).map(n => n.textContent).join(' ')")
+            key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+            key(scenario, KeyEvent.KEYCODE_DPAD_DOWN)
+            assertEquals("\"in front of\"", selected())
+            key(scenario, KeyEvent.KEYCODE_DPAD_RIGHT)
+            assertEquals("\"me\"", selected())
+            key(scenario, KeyEvent.KEYCODE_DPAD_LEFT)
+            assertEquals("\"in front of\"", selected())
+            assertEquals("\"0,1,2,3,4\"", js(scenario, "Array.from(document.querySelectorAll('.readbook-word'))" +
+                ".map(n => n.dataset.narrationWord).join(',')"))
+            screenshot("phrase-epub")
+            key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+            waitFor(scenario) { it.findViewById<TextView>(R.id.lookupMeaning).text.toString() == "在……前面" }
+            key(scenario, KeyEvent.KEYCODE_DPAD_RIGHT)
+            assertEquals("\"me\"", selected())
+            js(scenario, "document.querySelector('b .readbook-word').click()")
+            waitFor(scenario) { it.findViewById<TextView>(R.id.lookupMeaning).text.toString() == "在……前面" }
+        }
     }
 
     @Test fun nativeUpDownMovesOneLineAndPreservesColumnThroughShortLine() {
@@ -250,15 +420,15 @@ class ReaderWordLookupDeviceTest {
         launch(false).use { scenario ->
             waitFor(scenario) { it.findViewById<LinearLayout>(R.id.pageContentStack).childCount > 0 }
             nativeClick(scenario,"apple")
-            waitFor(scenario) { audio.isMusicActive }
+            waitFor(scenario) { pronunciationActive(audio) }
             nativeClick(scenario,"river")
             waitFor(scenario) { it.findViewById<TextView>(R.id.lookupMeaning).text.toString()=="河流" }
             Thread.sleep(100)
-            assertFalse("Previous pronunciation must stop on a new word",audio.isMusicActive)
+            assertFalse("Previous pronunciation must stop on a new word",pronunciationActive(audio))
             key(scenario,KeyEvent.KEYCODE_DPAD_RIGHT)
             assertEquals("slow",nativeSelectedWord(scenario))
             Thread.sleep(1200)
-            assertFalse("Late audio must not play after the popup closes",audio.isMusicActive)
+            assertFalse("Late audio must not play after the popup closes",pronunciationActive(audio))
         }
     }
 
@@ -280,12 +450,12 @@ class ReaderWordLookupDeviceTest {
                 }
                 waitFor(scenario) { it.findViewById<LinearLayout>(R.id.pageContentStack).childCount>0 }
                 nativeClick(scenario,"apple")
-                waitFor(scenario) { audio.isMusicActive }
+                waitFor(scenario) { pronunciationActive(audio) }
                 val start=SystemClock.uptimeMillis()
                 key(scenario,KeyEvent.KEYCODE_DPAD_RIGHT)
                 assertTrue("UI must not wait for native audio release",SystemClock.uptimeMillis()-start<300)
                 assertTrue(releaseStarted.await(2,TimeUnit.SECONDS))
-                waitFor(scenario) { !audio.isMusicActive }
+                waitFor(scenario) { !pronunciationActive(audio) }
                 scenario.onActivity { assertEquals(View.GONE,it.findViewById<View>(R.id.wordLookupPanel).visibility) }
                 assertEquals("river",nativeSelectedWord(scenario))
                 // The old release remains deliberately blocked while the UI handles another key.
@@ -293,10 +463,10 @@ class ReaderWordLookupDeviceTest {
                 assertEquals("apple",nativeSelectedWord(scenario))
                 key(scenario,KeyEvent.KEYCODE_DPAD_RIGHT)
                 key(scenario,KeyEvent.KEYCODE_DPAD_CENTER)
-                waitFor(scenario) { audio.isMusicActive }
+                waitFor(scenario) { pronunciationActive(audio) }
                 allowRelease.countDown()
                 Thread.sleep(100)
-                assertTrue("Old focus cleanup must not stop the next pronunciation",audio.isMusicActive)
+                assertTrue("Old focus cleanup must not stop the next pronunciation",pronunciationActive(audio))
             } finally { allowRelease.countDown() }
         }
     }
@@ -308,8 +478,8 @@ class ReaderWordLookupDeviceTest {
             waitFor(scenario) { it.findViewById<LinearLayout>(R.id.pageContentStack).childCount>0 }
             for (word in listOf("apple","river","apple","river")) {
                 nativeClick(scenario,word)
-                waitFor(scenario) { audio.isMusicActive }
-                waitFor(scenario) { !audio.isMusicActive }
+                waitFor(scenario) { pronunciationActive(audio) }
+                waitFor(scenario) { !pronunciationActive(audio) }
                 Thread.sleep(300)
                 val start=SystemClock.uptimeMillis()
                 key(scenario,KeyEvent.KEYCODE_DPAD_UP)

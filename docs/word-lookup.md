@@ -2,6 +2,8 @@
 
 Android TV 1.1.0 支持鼠标左键点英文单词，也支持确认键进入选词、方向键移动、再次确认查询。浮层仅显示原词、必要时的词形原形及中文释义；点击外部、返回或确认可收起。长释义可用鼠标滚动；浮窗内按方向键会收起浮窗并移动选词光标。失败时点击浮层或确认重试，沿用原请求标识。
 
+浮窗按实际可用宽高分别调整英文标题（18–26sp）与中文释义（16–20sp）。换词、释义加载完成或窗口大小改变时都会重新排版。达到最小字号仍放不下的条目保留全文，可在浮窗内滚动到末行。
+
 纯文本与 XHTML 共用 `WordLookupRequest`，包含 bookId、pageNumber、word、context、selectionStart（UTF-16）和 requestId。`POST /api/tv/word-lookup` 使用设备凭证并验证儿童对书籍的授权，儿童与书名从服务端取值。阅读计时与服务端防沉迷规则继续生效。
 
 阅读服务器配置 `WORDLEARNING_API_URL`（HTTPS `/api` 地址，隔离测试可用 loopback HTTP）和 `WORDLEARNING_INTEGRATION_KEY`。wordlearning 配置相同的 `READBOOK_INTEGRATION_KEY` 及 JSON 格式的 `READBOOK_USER_MAP`，将阅读儿童 ID 映射至有效学生 ID；真实值仅保存在受保护部署配置中。集成凭证不下发电视。
@@ -40,3 +42,11 @@ cd ../tv-app
 
 
 1.1.4修复连续查词后的浮窗卡顿：通过实际小米遥控器相同注入路径复现，方向键已送达，但主线程在 `MediaPlayer.release()` 停顿约2.5秒。现在每次发音的播放器操作和清理由独立线程持有，浮窗先收起，停止操作不等待底层释放；旧音频焦点和文件也不影响新发音。新增完整播放后反复换词与慢释放压力测试，不修改遥控器桥接或音量配置。
+
+## 电视端词组选择（1.3.0 / 14）
+
+遥控器移动到已收录的连续词组时，整组高亮。左右键一次经过整个词组，上下键仍按排版行移动。鼠标点任一成员都查询并朗读原文中的完整词组。原生文本和 EPUB 共用 `ReaderPhrases`，候选重叠时先取词数更多的，同长度取靠前的。标点和段落结束匹配。EPUB 保留原来的逐词节点供随页朗读对齐，词组可跨内联样式和自然换行。
+
+电视随包携带 `reader-phrases.txt`，其中 8,452 个不同写法包含教学词库的英文词组、常用表达和动词变形。开源部分取自 Princeton WordNet 3.0，采用有语料标注的多词词条，并补入动词加小品词的条目。词表用于定位选区，中文释义沿用 WordLearning 词库和联网词典。APK 内附原始许可证 `assets/licenses/WordNet-3.0.txt`。[GitHub 数据源](https://github.com/nltk/nltk_data/blob/96f9b3252457a2b97e52aec64c3dfceeb5c312d5/packages/corpora/wordnet.zip)
+
+使用 `python3 tv-app/scripts/build_reader_phrases.py <wordnet.zip> <words.db>` 可重建词表。脚本校验归档哈希，仅从教学库读取英文拼写。发布时需配套更新阅读服务和 WordLearning 的查义、发音校验，保留选区原文及其 UTF-16 位置。

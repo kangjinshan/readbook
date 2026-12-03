@@ -19,6 +19,11 @@ object ReaderWordNavigation {
 
 object ReaderWords {
     val pattern = Regex("[A-Za-z]+(?:['’\\-][A-Za-z]+)*")
+    private val spaces = Regex("[ \\t\\r\\n\\u00a0]+")
+    private val term = Regex("${pattern.pattern}(?:${spaces.pattern}${pattern.pattern}){0,5}")
+
+    fun validTerm(text: String): Boolean = text.length <= 64 && term.matches(text)
+    fun display(text: String): String = spaces.replace(text, " ")
 
     fun ranges(text: String): List<IntRange> = pattern.findAll(text)
         .filter { it.value.length <= 64 }.map { it.range }.toList()

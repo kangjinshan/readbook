@@ -47,7 +47,7 @@ describe('authenticated reading word lookup', () => {
           audioSha256:mode === 'bad-audio' ? 'wrong' : createHash('sha256').update(audioBytes).digest('hex'),privateKey:'must-not-leak'}));
         return;
       }
-      res.end(JSON.stringify({ success: true, word: 'apple', lemma: 'apple', meaning: '苹果', details: '',
+      res.end(JSON.stringify({ success: true, word: parsed.word, lemma: parsed.word, meaning: '苹果', details: '',
         source: 'wordlearning', recorded: true, isPersonName: false, candidateStatus: 'candidate',
         integrationKey: 'must-not-leak', user_id: 99 }));
     });
@@ -85,6 +85,13 @@ describe('authenticated reading word lookup', () => {
     expect((await lookup({ ...payload, bookId: 2 })).body.code).toBe(3005);
     expect(calls).toHaveLength(0);
   });
+  it('forwards a complete phrase and its original UTF-16 position', async () => {
+    const word = 'in front\u00a0of', context = '📚 ' + word + ' me.';
+    const request = { ...payload, word, context, selectionStart: 3 };
+    expect((await lookup(request)).body.data.word).toBe(word);
+    expect(calls[0].body).toMatchObject({ word, context, selectionStart: 3 });
+    expect((await lookup({ ...request, selectionStart: 4 })).body.code).toBe(501);
+  });
   it.each([{ word: '<script>' }, { selectionStart: 4 }, { context: 'x'.repeat(601) },
     { pageNumber: 0 }, { requestId: 'short' }])('rejects malformed or mismatched selection %p', async update => {
     expect((await lookup({ ...payload, ...update })).body.code).toBe(501);
@@ -99,9 +106,9 @@ describe('authenticated reading word lookup', () => {
   });
 
   it('authorizes audio separately, verifies its hash and returns only the clicked word recording', async () => {
-    async function audio(bookId: number) {
+    async function audio(bookId: number, word = 'highest') {
       const response=await fetch(`${origin}/api/tv/word-audio`,{method:'POST',
-        headers:{'Content-Type':'application/json',Authorization:'Bearer reader-test'},body:JSON.stringify({bookId,word:'highest',word_id:999})});
+        headers:{'Content-Type':'application/json',Authorization:'Bearer reader-test'},body:JSON.stringify({bookId,word,word_id:999})});
       return {status:response.status,body:await response.json() as any};
     }
     expect((await audio(2)).body.code).toBe(3005);
@@ -112,6 +119,8 @@ describe('authenticated reading word lookup', () => {
     expect(result.body.data.word).toBe('highest');
     expect(result.body.data.privateKey).toBeUndefined();
     expect(calls[0].body).toEqual({action:'reader_audio',reader_child_id:1,word:'highest'});
+    expect((await audio(1, 'took off')).body.data.word).toBe('took off');
+    expect(calls[1].body.word).toBe('took off');
     mode='bad-audio'; expect((await audio(1)).status).toBe(503);
   });
 });

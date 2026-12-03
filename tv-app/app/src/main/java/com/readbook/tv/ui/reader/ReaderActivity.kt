@@ -80,7 +80,10 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     private lateinit var preferenceManager: PreferenceManager
     private lateinit var readingControlCoordinator: ReadingControlCoordinator
     private lateinit var remoteControlHandler: RemoteControlHandler
-    private val nativeWords = NativeWordSelector { showWordLookup(it) }
+    private val readerPhrases by lazy {
+        assets.open("reader-phrases.txt").bufferedReader().useLines { ReaderPhrases(it) }
+    }
+    private val nativeWords by lazy { NativeWordSelector(readerPhrases) { showWordLookup(it) } }
     private var selectingWords = false
     private var lookupJob: Job? = null
     private var wordAudioJob: Job? = null
@@ -201,6 +204,11 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
 
     private inner class ReaderWebBridge {
         @JavascriptInterface
+        fun phraseRanges(text: String): String = readerPhrases.selectionRanges(text, allowSourceNewline = true)
+            .filter { range -> range.any { text[it].isWhitespace() } }
+            .joinToString(prefix = "[", postfix = "]") { "[${it.first},${it.last + 1}]" }
+
+        @JavascriptInterface
         fun onWordSelected(json: String?) {
             if (json == null || json.length > 2000) return
             val selection = runCatching {
@@ -208,7 +216,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                 val word = value.getString("word")
                 val context = value.getString("context")
                 val start = value.getInt("selectionStart")
-                require(word.length <= 64 && ReaderWords.pattern.matches(word))
+                require(ReaderWords.validTerm(word))
                 require(context.length <= 600 && start >= 0 && context.substring(start, start + word.length) == word)
                 ReaderWordSelection(word, context, start)
             }.getOrNull() ?: return
@@ -1209,7 +1217,9 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                 best = minOf(start + 1, normalizedContent.length)
             }
 
-            val adjustedEnd = adjustMeasuredBreakPoint(normalizedContent, start, best)
+            // Even a very small viewport must advance if a whole phrase cannot fit.
+            val adjustedEnd = adjustMeasuredBreakPoint(normalizedContent, start, best).takeIf { it > start }
+                ?: ReaderPageBreaks.adjustBreakPoint(normalizedContent, start, best)
             val pageText = normalizedContent.substring(start, adjustedEnd).trimEnd('\n')
             if (pageText.isNotBlank()) {
                 pages.add(pageText)
@@ -1261,7 +1271,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         }
 
         val adjustedEnd = adjustMeasuredBreakPoint(normalizedContent, start, best)
-            .coerceAtLeast(start + 1)
+        if (adjustedEnd == start) return null
         val segment = normalizedContent.substring(start, adjustedEnd).trimEnd('\n')
         binding.contentText.text = segment
         binding.contentText.measure(widthSpec, heightSpec)
@@ -1310,7 +1320,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     private fun adjustMeasuredBreakPoint(text: String, start: Int, fittedEnd: Int): Int =
-        ReaderPageBreaks.adjustBreakPoint(text, start, fittedEnd)
+        readerPhrases.breakBeforePhrase(text, start, ReaderPageBreaks.adjustBreakPoint(text, start, fittedEnd))
 
     private fun currentLocalPageCount(): Int =
         when (activeRenderMode) {
@@ -1918,7 +1928,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     private fun showWordSelectionHint() {
-        binding.wordSelectionHint.text = "上下换行 · 左右选词 · 确认查词 · 返回结束选词"
+        binding.wordSelectionHint.text = "上下换行 · 左右选词或词组 · 确认查义 · 返回结束"
         binding.wordSelectionHint.visibility = View.VISIBLE
     }
 
@@ -1960,7 +1970,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         wordAudioPlayer?.stop()
         val generation = ++lookupGeneration
         binding.wordLookupPanel.visibility = View.VISIBLE
-        binding.lookupWord.text = request.word
+        val displayWord = ReaderWords.display(request.word)
+        binding.lookupWord.text = displayWord
         binding.lookupMeaning.text = "正在查询中文释义…"
         lookupCanRetry = false
         binding.lookupScroll.scrollTo(0, 0)
@@ -1970,8 +1981,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             try {
                 val result = bookRepository.lookupWord(request)
                 if (generation != lookupGeneration) return@launch
-                binding.lookupWord.text = if (result.lemma != null && !result.lemma.equals(request.word, true))
-                    "${request.word}  ·  ${result.lemma}" else request.word
+                binding.lookupWord.text = if (result.lemma != null && !result.lemma.equals(displayWord, true))
+                    "${displayWord}  ·  ${result.lemma}" else displayWord
                 binding.lookupMeaning.text = listOf(result.meaning, result.details.orEmpty())
                     .filter { it.isNotBlank() }.distinct().joinToString("\n\n")
             } catch (cancelled: CancellationException) {

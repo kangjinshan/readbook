@@ -22,12 +22,29 @@ http.createServer(async (req, res) => {
     if (body.word === 'slow') await new Promise(resolve => setTimeout(resolve, 800));
     const name = ['Harry', 'Jack', 'Annie', 'Will'].includes(body.word);
     data = { word: body.word, lemma: body.word.toLowerCase(),
-      meaning: name ? `${body.word}（人物姓名）` : ({apple:'苹果',river:'河流',retry:'重试',slow:'缓慢的',monster:'怪物；怪兽'}[body.word] || '测试释义'),
+      meaning: name ? `${body.word}（人物姓名）` : ({apple:'苹果',river:'河流',retry:'重试',slow:'缓慢的',monster:'怪物；怪兽',
+        'ice cream':'冰淇淋','in front of':'在……前面'}[body.word] || '测试释义'),
       details: '', source: 'wordlearning', isPersonName: name, recorded: !name,
       candidateStatus: name ? 'excluded_name' : 'candidate' };
+    if (body.word === 'take off') {
+      data.meaning = [
+        '① 起飞。指飞机离开地面，开始飞行。',
+        '② 脱下。指把身上的衣服或鞋帽取下来。',
+        '③ 离开。指某人突然或匆忙离开一个地方。',
+        '④ 走红。指事业或产品很快变得受欢迎。',
+        '⑤ 请假。指暂时离开工作岗位，休息一段时间。'
+      ].join('\n');
+    }
+    if (body.word === 'misunderstandings') {
+      data.lemma = 'misunderstanding';
+      data.meaning = '误会，误解。';
+      data.details = Array.from({length: 40}, (_, i) =>
+        `${i + 1}. 双方对同一句话有不同理解时，可能会产生误会。`).join('\n');
+    }
     if (!name) lookups.set(body.requestId, body);
   } else if (req.url === '/api/tv/word-audio') {
-    const file = process.env.READER_QA_AUDIO_DIR && /^[A-Za-z]+$/.test(body.word) && path.join(process.env.READER_QA_AUDIO_DIR, body.word.toLowerCase()+'.mp3');
+    const file = process.env.READER_QA_AUDIO_DIR && typeof body.word === 'string' && body.word.length <= 64 &&
+      /^[A-Za-z]+(?: [A-Za-z]+){0,5}$/.test(body.word) && path.join(process.env.READER_QA_AUDIO_DIR, body.word.toLowerCase()+'.mp3');
     if (!file || !fs.existsSync(file)) { res.statusCode=404; return res.end(JSON.stringify({code:500,message:'No test audio'})); }
     if (body.word === 'river') await new Promise(resolve => setTimeout(resolve, 900));
     const bytes=fs.readFileSync(file);
