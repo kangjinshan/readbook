@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { success, error } from '../utils/response';
 import { ErrorCodes, config } from '../config';
-import { query, queryOne, execute } from '../database';
+import { query, queryOne, execute, transaction } from '../database';
 import { deviceAuth, requireDeviceBound } from '../middleware/deviceAuth';
 import { asyncHandler } from '../middleware/errorHandler';
 import { generateBindCode } from '../utils/crypto';
@@ -235,6 +235,7 @@ router.get('/sync', deviceAuth, requireDeviceBound, asyncHandler(async (req: Req
     total_chapters: number | null;
     current_page: number | null;
     last_read_at: string | null;
+    progress_reset: number;
   };
   type ChildRow = {
     id: number;
@@ -264,11 +265,13 @@ router.get('/sync', deviceAuth, requireDeviceBound, asyncHandler(async (req: Req
   // 获取授权书籍
   const books = query(
     `SELECT b.id, b.title, b.author, b.cover_path, b.format, b.total_pages, b.total_chapters,
-      rp.current_page, rp.last_read_at
+      rp.current_page, strftime('%Y-%m-%dT%H:%M:%fZ', rp.last_read_at) AS last_read_at,
+      (rp.id IS NOT NULL AND rp.last_read_at IS NULL) AS progress_reset
      FROM book_assignments ba
      JOIN books b ON ba.book_id = b.id
      LEFT JOIN reading_progress rp ON rp.book_id = b.id AND rp.child_id = ba.child_id
-     WHERE ba.child_id = ?`,
+     WHERE ba.child_id = ?
+     ORDER BY last_read_at DESC, b.id ASC`,
     [childId]
   ) as SyncBookRow[];
 
@@ -328,7 +331,8 @@ router.get('/sync', deviceAuth, requireDeviceBound, asyncHandler(async (req: Req
       totalChapters: book.total_chapters,
       progress: {
         currentPage: book.current_page || 1,
-        lastReadAt: book.last_read_at
+        lastReadAt: book.last_read_at,
+        ...(book.progress_reset ? { reset: true } : {})
       },
       bookmarks: bookmarksByBookId.get(book.id) ?? []
     })),
@@ -527,21 +531,28 @@ router.post('/session/start', deviceAuth, requireDeviceBound, asyncHandler(async
 
   closeDanglingReadingSessions(childId);
 
-  // 创建会话
-  const result = execute(
-    `INSERT INTO reading_sessions (child_id, book_id, device_id, start_time, start_page)
-     VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?)`,
-    [childId, bookId, deviceId, startPage]
-  );
-
-  const sessionId = result.lastInsertRowId.toString();
   const policy = antiAddictionService.getPolicy(childId);
-  const todayMinutes = antiAddictionService.getTodayReadingMinutes(childId);
 
   if (!policy) {
     error(res, ErrorCodes.SERVER_ERROR, '获取防沉迷策略失败');
     return;
   }
+
+  // Even a visit to page one that ends before its first heartbeat counts as a read.
+  const sessionId = transaction(() => {
+    const result = execute(
+      `INSERT INTO reading_sessions (child_id, book_id, device_id, start_time, start_page)
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?)`,
+      [childId, bookId, deviceId, startPage]
+    );
+    execute(
+      `INSERT INTO reading_progress (child_id, book_id, current_page, last_read_at)
+       VALUES (?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+       ON CONFLICT(child_id, book_id) DO UPDATE SET last_read_at = excluded.last_read_at`,
+      [childId, bookId, startPage]
+    );
+    return result.lastInsertRowId.toString();
+  });
 
   success(res, {
     sessionId,
@@ -555,7 +566,7 @@ router.post('/session/start', deviceAuth, requireDeviceBound, asyncHandler(async
       allowedFontSizes: policy.allowedFontSizes,
       allowedThemes: policy.allowedThemes
     },
-    todayReadMinutes: todayMinutes,
+    todayReadMinutes: antiAddictionService.getTodayReadingMinutes(childId),
     continuousReadMinutes: antiAddictionService.getRollingWindowReadingMinutes(childId, policy),
     continuousReadSeconds: antiAddictionService.getRollingWindowReadingSecondsForPolicy(childId, policy)
   });
@@ -635,28 +646,15 @@ router.post('/session/heartbeat', deviceAuth, requireDeviceBound, asyncHandler(a
 
   // 更新阅读进度
   if (currentPage !== null) {
-    // 更新进度表
-    const existingProgress = queryOne(
-      'SELECT id FROM reading_progress WHERE child_id = ? AND book_id = ?',
-      [childId, session.book_id]
+    execute(
+      `INSERT INTO reading_progress (child_id, book_id, current_page, total_time_seconds, last_read_at)
+       VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+       ON CONFLICT(child_id, book_id) DO UPDATE SET
+         current_page = excluded.current_page,
+         total_time_seconds = reading_progress.total_time_seconds + excluded.total_time_seconds,
+         last_read_at = excluded.last_read_at`,
+      [childId, session.book_id, currentPage, safeDeltaSeconds]
     );
-
-    if (existingProgress) {
-      execute(
-        `UPDATE reading_progress SET
-          current_page = ?,
-          total_time_seconds = total_time_seconds + ?,
-          last_read_at = CURRENT_TIMESTAMP
-        WHERE child_id = ? AND book_id = ?`,
-        [currentPage, safeDeltaSeconds, childId, session.book_id]
-      );
-    } else {
-      execute(
-        `INSERT INTO reading_progress (child_id, book_id, current_page, total_time_seconds, last_read_at)
-        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-        [childId, session.book_id, currentPage, safeDeltaSeconds]
-      );
-    }
   }
 
   success(res, {

@@ -10,6 +10,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.CancellationException
 import retrofit2.HttpException
 import java.io.File
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
 /**
  * 书籍数据仓库
@@ -39,10 +42,10 @@ class BookRepository(
         return response.data ?: throw java.io.IOException("发音结果为空")
     }
 
-    private fun parseServerTimestamp(value: String?): Long {
-        return value?.let {
-            runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull()
-        } ?: System.currentTimeMillis()
+    // Older servers send SQLite UTC timestamps without an offset.
+    private val serverDateTime = DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneOffset.UTC)
+    private fun parseServerTimestamp(value: String?): Long? = value?.let {
+        runCatching { Instant.from(serverDateTime.parse(it.replace(' ', 'T'))).toEpochMilli() }.getOrNull()
     }
 
     // ==================== 书籍操作 ====================
@@ -63,7 +66,7 @@ class BookRepository(
                     book = book,
                     progress = progressByBookId[book.id]
                 )
-            }
+            }.sortedWith(compareByDescending<ShelfBookItem> { it.progress?.lastReadAt ?: 0L }.thenBy { it.book.id })
         }
 
     /**
@@ -100,13 +103,21 @@ class BookRepository(
         // 保存进度
         books.forEach { data ->
             data.progress?.let { progress ->
-                progressDao.insertProgress(
-                    ReadingProgress(
+                val local = progressDao.getProgressByBookId(data.id)
+                val remoteReadAt = parseServerTimestamp(progress.lastReadAt) ?: 0L
+                // Older clients only advanced updatedAt when saving a locally read page.
+                if (!progress.reset && local?.needsSync() == true && local.updatedAt > remoteReadAt) {
+                    if (local.lastReadAt != local.updatedAt) {
+                        progressDao.insertProgress(local.copy(lastReadAt = local.updatedAt))
+                    }
+                } else {
+                    progressDao.insertProgress(ReadingProgress(
+                        id = local?.id ?: 0,
                         bookId = data.id,
                         currentPage = progress.currentPage,
-                        lastReadAt = parseServerTimestamp(progress.lastReadAt)
-                    )
-                )
+                        lastReadAt = remoteReadAt
+                    ))
+                }
             }
             data.bookmarks?.let { bookmarks ->
                 syncBookmarksForBook(data.id, bookmarks)
@@ -199,47 +210,19 @@ class BookRepository(
     /**
      * 更新当前页
      */
-    suspend fun updateCurrentPage(bookId: Long, page: Int) {
-        val existing = progressDao.getProgressByBookId(bookId)
-        if (existing != null) {
-            progressDao.updateCurrentPage(
-                bookId = bookId,
-                page = page,
-                updatedAt = System.currentTimeMillis(),
-                syncStatus = SyncStatus.PENDING
-            )
-        } else {
-            progressDao.insertProgress(
-                ReadingProgress(
-                    bookId = bookId,
-                    currentPage = page,
-                    syncStatus = SyncStatus.PENDING
-                )
-            )
-        }
-    }
+    suspend fun updateCurrentPage(bookId: Long, page: Int) =
+        recordReading(bookId) { it.copy(currentPage = page) }
 
     /**
      * 增加阅读时长
      */
-    suspend fun addReadingTime(bookId: Long, seconds: Long) {
-        val existing = progressDao.getProgressByBookId(bookId)
-        if (existing != null) {
-            progressDao.addReadingTime(
-                bookId = bookId,
-                additionalSeconds = seconds,
-                updatedAt = System.currentTimeMillis(),
-                syncStatus = SyncStatus.PENDING
-            )
-        } else {
-            progressDao.insertProgress(
-                ReadingProgress(
-                    bookId = bookId,
-                    totalTimeSeconds = seconds,
-                    syncStatus = SyncStatus.PENDING
-                )
-            )
-        }
+    suspend fun addReadingTime(bookId: Long, seconds: Long) =
+        recordReading(bookId) { it.copy(totalTimeSeconds = it.totalTimeSeconds + seconds) }
+
+    private suspend fun recordReading(bookId: Long, update: (ReadingProgress) -> ReadingProgress) = database.withTransaction {
+        val local = progressDao.getProgressByBookId(bookId) ?: ReadingProgress(bookId = bookId)
+        val now = System.currentTimeMillis()
+        progressDao.insertProgress(update(local).copy(lastReadAt = now, updatedAt = now, syncStatus = SyncStatus.PENDING))
     }
 
     /**
@@ -334,7 +317,7 @@ class BookRepository(
             bookId = bookId,
             local = localBookmarks,
             remote = remoteBookmarks,
-            parseTimestamp = ::parseServerTimestamp
+            parseTimestamp = { parseServerTimestamp(it) ?: System.currentTimeMillis() }
         )
 
         bookmarkDao.deleteBookmarksByBookId(bookId)

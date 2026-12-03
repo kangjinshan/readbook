@@ -10,6 +10,8 @@ import com.readbook.tv.data.model.ControlPolicy
 import com.readbook.tv.data.model.ReadingProgress
 import com.readbook.tv.data.model.SyncStatus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -27,6 +29,8 @@ class SyncRepository(
     companion object {
         private const val TAG = "SyncRepository"
     }
+
+    private val syncMutex = Mutex()
 
     private fun parseServerTimestamp(value: String?): Long? =
         value?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() }
@@ -70,8 +74,8 @@ class SyncRepository(
     /**
      * 同步所有数据
      */
-    suspend fun sync(): Result<SyncResult> {
-        return withContext(Dispatchers.IO) {
+    suspend fun sync(): Result<SyncResult> = syncMutex.withLock {
+        withContext(Dispatchers.IO) {
             try {
                 val response = api.sync()
                 if (response.isSuccess() && response.data != null) {

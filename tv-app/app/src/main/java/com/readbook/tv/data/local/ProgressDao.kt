@@ -42,30 +42,6 @@ interface ProgressDao {
     suspend fun insertProgress(progress: ReadingProgress)
 
     /**
-     * 更新当前页
-     */
-    @Query("""
-        UPDATE reading_progress
-        SET currentPage = :page,
-            updatedAt = :updatedAt,
-            syncStatus = :syncStatus
-        WHERE bookId = :bookId
-    """)
-    suspend fun updateCurrentPage(bookId: Long, page: Int, updatedAt: Long, syncStatus: SyncStatus)
-
-    /**
-     * 增加阅读时长
-     */
-    @Query("""
-        UPDATE reading_progress
-        SET totalTimeSeconds = totalTimeSeconds + :additionalSeconds,
-            updatedAt = :updatedAt,
-            syncStatus = :syncStatus
-        WHERE bookId = :bookId
-    """)
-    suspend fun addReadingTime(bookId: Long, additionalSeconds: Long, updatedAt: Long, syncStatus: SyncStatus)
-
-    /**
      * 更新同步状态
      */
     @Query("UPDATE reading_progress SET syncStatus = :status WHERE id = :progressId")

@@ -28,7 +28,7 @@ data class ReadingProgress(
     val currentPage: Int = 1,
     val currentChapter: Int = 1,
     val totalTimeSeconds: Long = 0,
-    val lastReadAt: Long = System.currentTimeMillis(),
+    val lastReadAt: Long = 0, // A sync without a reading timestamp is not a read.
     val syncStatus: SyncStatus = SyncStatus.SYNCED,
     val updatedAt: Long = System.currentTimeMillis()
 ) {

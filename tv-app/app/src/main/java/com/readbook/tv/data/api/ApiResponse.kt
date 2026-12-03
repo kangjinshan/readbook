@@ -133,7 +133,9 @@ data class ProgressData(
     @SerializedName("currentPage")
     val currentPage: Int,
     @SerializedName("lastReadAt")
-    val lastReadAt: String?
+    val lastReadAt: String?,
+    @SerializedName("reset")
+    val reset: Boolean = false
 )
 
 /**
