@@ -47,10 +47,7 @@
   function visibleWords() {
     var scroller = document.getElementById('page-scroll').getBoundingClientRect();
     return Array.from(document.querySelectorAll('#chapter-content .readbook-word')).filter(function (word) {
-      return Array.from(word.getClientRects()).some(function (r) {
-        return r.width > 0 && r.left >= scroller.left - 1 && r.right <= scroller.right + 1 &&
-          r.top >= scroller.top - 1 && r.bottom <= scroller.bottom + 1;
-      }) && getComputedStyle(word).visibility === 'visible';
+      return window.__readbookVisibleRects(word, scroller).length > 0 && getComputedStyle(word).visibility === 'visible';
     });
   }
   window.__readbookWordMove = function (delta, vertical) {
@@ -61,12 +58,9 @@
       var viewport = document.getElementById('page-scroll').getBoundingClientRect();
       var boxes = [];
       words.forEach(function (word) {
-        Array.from(word.getClientRects()).forEach(function (r) {
-          if (r.width && r.top >= viewport.top - 1 && r.bottom <= viewport.bottom + 1 &&
-              r.left >= viewport.left - 1 && r.right <= viewport.right + 1) {
-            boxes.push({node: word, left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+        window.__readbookVisibleRects(word, viewport).forEach(function (r) {
+          boxes.push({node: word, left: r.left, right: r.right, top: r.top, bottom: r.bottom,
               column: Math.min(1, Math.max(0, Math.floor(((r.left + r.right) / 2 - viewport.left) / (viewport.width / 2))))});
-          }
         });
       });
       var current = boxes.filter(function (b) { return b.node === selected; })

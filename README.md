@@ -257,7 +257,9 @@ ssh <deploy-user>@<deploy-host> "pm2 stop <pm2-process-name> && cd <server-deplo
 - Web 登出时已清空全部 Store 数据，防止下一个用户看到残留信息
 - Web 书籍预览已修复 XSS 风险（renderBaseUrl 转义处理）
 
-## 阅读器（Android TV 1.3.1）
+## 阅读器（Android TV 1.3.2）
+
+Nate the Great 系列支持三档大字排版。正文按电视宽度换行，插图按剩余空间等比缩放。文字密集时按原书页分屏，续读仍能看到对应插图。
 
 书架按最近阅读时间排序。打开一本书，即使只读了第一页，返回后也会排到最前。未读书排在后面，刷新书架和重启应用都会保留阅读顺序。
 

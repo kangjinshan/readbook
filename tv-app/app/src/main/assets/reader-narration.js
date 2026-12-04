@@ -20,16 +20,15 @@
     var fixed = document.body.classList.contains('readbook-fixed');
     function visible(node) {
       if (fixed) return true; // The whole fixed canvas is one printed spread.
-      return Array.from(node.getClientRects()).some(function (r) {
-        return r.width > 0 && r.height > 0 && r.left >= viewport.left - 1 && r.right <= viewport.right + 1 &&
-          r.top >= viewport.top - 1 && r.bottom <= viewport.bottom + 1;
-      });
+      return window.__readbookVisibleRects(node, viewport).length > 0;
     }
     return {
       words: Array.from(document.querySelectorAll('[data-narration-word]')).filter(visible).map(function (n) {
         return [Number(n.dataset.narrationChapter), Number(n.dataset.narrationWord)];
       }),
-      images: Array.from(document.querySelectorAll('[data-narration-image]')).filter(visible).map(function (n) {
+      images: Array.from(document.querySelectorAll('[data-narration-image]')).filter(function (n) {
+        return !n.closest('[data-readbook-silent]') && visible(n);
+      }).map(function (n) {
         return [Number(n.dataset.narrationChapter), Number(n.dataset.narrationImage)];
       })
     };

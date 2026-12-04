@@ -113,6 +113,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     private var currentPage = 1
     private var currentChapter = 1
     private var currentLocalPageIndex = 0
+    private var printedPages = ReaderPrintedPages(emptyList())
     private var pageContent: String = ""
     private var chapters: List<Chapter> = emptyList()
     private var currentChapterMeta: Chapter? = null
@@ -226,9 +227,12 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         }
 
         @JavascriptInterface
-        fun onLayoutReady(pageCount: String?) {
+        fun onLayoutReady(pageCount: String?, sourcePages: String?) {
             val resolvedPageCount = pageCount?.toIntOrNull()?.coerceAtLeast(1) ?: 1
             runOnUiThread {
+                if (onHtmlLayoutReady == null) return@runOnUiThread
+                printedPages = ReaderPrintedPages(sourcePages.orEmpty().split(',').mapNotNull { it.toIntOrNull() }
+                    .takeIf { it.size == resolvedPageCount }.orEmpty())
                 onHtmlLayoutReady?.invoke(resolvedPageCount)
                 onHtmlLayoutReady = null
             }
@@ -780,6 +784,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             }
         }
 
+        val previousPrintPosition = printedPages.positionAt(currentLocalPageIndex)
         val previousChapterIndex = currentChapter
         awaitContentViewport()
 
@@ -797,8 +802,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                 binding.nativeContentContainer.visibility = View.GONE
                 binding.chapterWebView.visibility = View.VISIBLE
                 currentLocalPageIndex = when {
-                    keepCurrentProgress && previousChapterIndex == chapterMeta.chapterIndex -> {
-                        currentLocalPageIndex.coerceIn(0, currentHtmlPageCount - 1)
+                    keepCurrentProgress && previousChapterIndex == chapterWithContent.chapterIndex -> {
+                        printedPages.screenFor(previousPrintPosition) ?: currentLocalPageIndex.coerceIn(0, currentHtmlPageCount - 1)
                     }
                     restoreLocalReaderPosition(chapterWithContent) -> {
                         currentLocalPageIndex
@@ -821,6 +826,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         }
 
         activeRenderMode = ReaderRenderMode.NATIVE
+        printedPages = ReaderPrintedPages(emptyList())
         currentHtmlChapter = null
         currentHtmlPageCount = 0
         currentChapterPages = pages
@@ -885,6 +891,9 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         }
 
     private fun buildPagedHtmlDocument(document: HtmlChapterDocument): String {
+        val title = intent.getStringExtra(EXTRA_BOOK_TITLE).orEmpty()
+        val illustratedSeries = title.startsWith("Nate the Great", ignoreCase = true) ||
+            title.equals("The Case of the Fleeing Fang", ignoreCase = true)
         val cssBlock = document.cssTexts.joinToString("\n") { "<style>$it</style>" }
         val pagePaddingHorizontal = 0
         val pagePaddingTop = 0
@@ -985,6 +994,48 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
               <style>
                 html, body { margin: 0 !important; padding: 0 !important; }
                 body.readbook-publisher { font-size: ${preferenceManager.fontSize.dp / 1.9}px !important; }
+                body.readbook-large-print:not(.readbook-fixed) #chapter-content p {
+                  font-size: var(--readbook-type) !important; line-height: 1.18 !important;
+                }
+                .readbook-large-print #chapter-content .readbook-publisher-page {
+                  padding: 38px 23px 15px;
+                }
+                .readbook-large-print #chapter-content .readbook-publisher-inner {
+                  display: flow-root; overflow-wrap: anywhere;
+                }
+                .readbook-large-print #chapter-content .readbook-publisher-inner p {
+                  margin-block: 0; white-space: normal;
+                }
+                .readbook-large-print #chapter-content .readbook-publisher-inner .centerpartner {
+                  max-width: 100%;
+                }
+                .readbook-large-print #chapter-content .readbook-illustration :is(div,span,a) {
+                  max-height: 100%;
+                }
+                .readbook-large-print #chapter-content .readbook-illustration img {
+                  width: auto !important; max-height: 100%; max-width: 100%; object-fit: contain;
+                }
+                #chapter-content .readbook-wide .readbook-publisher-inner {
+                  display: flex; align-items: center; gap: 20px;
+                }
+                #chapter-content .readbook-art {
+                  flex: 0 0 40%; height: 100%; display: flex; flex-direction: column; justify-content: center;
+                }
+                #chapter-content .readbook-art > .readbook-illustration {
+                  flex: 1 1 0; min-height: 0; margin: 0;
+                }
+                #chapter-content .readbook-text-window { flex: 1; min-width: 0; height: 100%; overflow: hidden; display: flex; align-items: center; }
+                #chapter-content .readbook-text-columns { flex: 0 0 100%; min-width: 0; column-count: 1; column-fill: auto; column-gap: 0; }
+                #chapter-content .readbook-text-columns :is(p,div,section) {
+                  break-before: auto; break-after: auto; break-inside: auto;
+                }
+                #chapter-content .readbook-text-columns p { text-indent: 0; }
+                #chapter-content .readbook-text-columns :is(.big, [class*="stickupcaps"]) {
+                  font-size: 1.15em; line-height: 1; vertical-align: baseline;
+                }
+                #chapter-content .readbook-text-columns .centerpartner { display: block; }
+                #chapter-content .readbook-sentence { text-wrap: pretty; }
+                #chapter-content .readbook-sentence > p { display: inline; }
                 #page-stage { background: #fff; color: #171717; }
                 #page-scroll { top: 28px; bottom: 14px; }
                 .readbook-publisher #page-scroll, .readbook-fixed #page-scroll { top: 0; bottom: 0; }
@@ -1016,7 +1067,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
               <script>$wordSelectionScript</script>
               <script>$narrationScript</script>
             </head>
-            <body>
+            <body class="${if (illustratedSeries) "readbook-large-print" else ""}" style="--readbook-type: ${preferenceManager.fontSize.dp * 0.8}px">
               <div id="page-stage">
                 <div id="reader-book-title">${android.text.TextUtils.htmlEncode(intent.getStringExtra(EXTRA_BOOK_TITLE).orEmpty())}</div>
                 <div id="page-shell">
@@ -1790,8 +1841,11 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
 
     private suspend fun saveLocalReaderPosition() {
         val chapterMeta = currentChapterMeta ?: return
+        val printPosition = printedPages.positionAt(currentLocalPageIndex)
         getSharedPreferences(PREFS_READER_POSITION, MODE_PRIVATE)
             .edit()
+            .putInt("book_${bookId}_print_page", printPosition?.page ?: -1)
+            .putInt("book_${bookId}_print_part", printPosition?.part ?: 0)
             .putInt("book_${bookId}_server_page", currentPage)
             .putInt("book_${bookId}_chapter", chapterMeta.chapterIndex)
             .putInt("book_${bookId}_local_page", currentLocalPageIndex)
@@ -1809,7 +1863,11 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         if (savedServerPage != currentPage || savedChapter != chapter.chapterIndex || savedLocalPage < 0) {
             return false
         }
-        currentLocalPageIndex = savedLocalPage.coerceIn(0, currentLocalPageCount() - 1)
+        // Older versions saved the index of the facing-page spread.
+        val source = preferences.getInt("book_${bookId}_print_page", savedLocalPage * 2)
+        val part = preferences.getInt("book_${bookId}_print_part", 0)
+        currentLocalPageIndex = printedPages.screenFor(ReaderPrintPosition(source, part))
+            ?: savedLocalPage.coerceIn(0, currentLocalPageCount() - 1)
         return true
     }
 
