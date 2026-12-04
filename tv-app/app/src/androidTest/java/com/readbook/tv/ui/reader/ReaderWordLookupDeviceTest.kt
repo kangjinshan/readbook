@@ -42,6 +42,10 @@ class ReaderWordLookupDeviceTest {
 
     private fun launch(html: Boolean, bookText: String = text, htmlMarkup: String? = null): ActivityScenario<ReaderActivity> {
         check(BuildConfig.DEFAULT_BASE_URL == "http://127.0.0.1:8896/") { "Use the isolated device fixture build" }
+        app.preferenceManager.forbiddenStartTime = "00:00"
+        app.preferenceManager.forbiddenEndTime = "00:00"
+        app.readingControlCoordinator.handlePolicySynced()
+        app.readingControlCoordinator.recheck()
         val id = if (html) 90002L else 90001L
         runBlocking {
             app.database.bookDao().insertBook(Book(id, "Reader lookup QA", null, null, 1, 1, downloaded=true))

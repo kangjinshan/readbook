@@ -150,7 +150,10 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         const val EXTRA_BOOK_ID = "book_id"
         const val EXTRA_BOOK_TITLE = "book_title"
         const val EXTRA_TOTAL_PAGES = "total_pages"
+        const val KEYCODE_HOME_CONFIRM_PROMPT = KeyEvent.KEYCODE_F12
     }
+
+    internal var homeLauncherAction: () -> Unit = { launchTvHome() }
 
     private enum class MenuTab {
         SETTINGS,
@@ -255,6 +258,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         setContentView(binding.root)
         binding.remainingTimeText.bringToFront()
         binding.narrationStatus.bringToFront()
+        binding.homeConfirmOverlay.bringToFront()
         bookRepository = app.bookRepository
         preferenceManager = app.preferenceManager
         readingControlCoordinator = app.readingControlCoordinator
@@ -276,6 +280,9 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         setupMenuButtons()
         binding.wordLookupPanel.setOnClickListener { if (lookupCanRetry) lookupRequest?.let { performWordLookup(it) } }
         binding.wordSelectionHint.setOnClickListener { startWordSelection() }
+        binding.homeConfirmOverlay.setOnClickListener { dismissHomeConfirm() }
+        binding.homeConfirmStay.setOnClickListener { dismissHomeConfirm() }
+        binding.homeConfirmLeave.setOnClickListener { confirmReturnHome() }
         loadBookmarks()
         setupNarration()
 
@@ -332,6 +339,9 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (isHomeConfirmVisible()) {
+            return super.dispatchTouchEvent(event)
+        }
         if (event.actionMasked == MotionEvent.ACTION_DOWN && binding.wordLookupPanel.visibility == View.VISIBLE) {
             val position = IntArray(2)
             binding.wordLookupPanel.getLocationOnScreen(position)
@@ -345,6 +355,36 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KEYCODE_HOME_CONFIRM_PROMPT) {
+            if (event.action == KeyEvent.ACTION_UP && !isHomeConfirmVisible()) {
+                showHomeConfirm()
+            }
+            return true
+        }
+        if (isHomeConfirmVisible()) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_BACK -> {
+                    if (event.action == KeyEvent.ACTION_UP) dismissHomeConfirm()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) binding.homeConfirmStay.requestFocus()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) binding.homeConfirmLeave.requestFocus()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    if (event.action == KeyEvent.ACTION_UP) {
+                        if (binding.homeConfirmLeave.hasFocus()) confirmReturnHome() else dismissHomeConfirm()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_MENU -> return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
         if (event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY || event.keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) {
             if (event.action == KeyEvent.ACTION_UP) setNarrationEnabled(
                 if (event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY) true else if (event.keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) false else !narrationEnabled)
@@ -359,8 +399,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                 KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
                 KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
                     if (event.action == KeyEvent.ACTION_DOWN) {
-                        dismissWordLookup()
                         selectingWords = true
+                        dismissWordLookup(resumeNarration = false)
                         showWordSelectionHint()
                         moveWordSelection(
                             if (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT || event.keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1,
@@ -433,6 +473,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (isHomeConfirmVisible()) return true
         if (binding.wordLookupPanel.visibility == View.VISIBLE) return super.onKeyDown(keyCode, event)
         if (isMenuVisible) {
             return super.onKeyDown(keyCode, event)
@@ -456,6 +497,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (isHomeConfirmVisible()) return true
         if (binding.wordLookupPanel.visibility == View.VISIBLE) return super.onKeyUp(keyCode, event)
         if (isMenuVisible) {
             return super.onKeyUp(keyCode, event)
@@ -1471,7 +1513,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
 
     private fun showNativeContent(content: ReaderPage) {
         dismissWordLookup(resumeNarration = false)
-        stopWordSelection()
+        stopWordSelection(resumeNarration = false)
         nativeWords.clear()
         binding.contentText.visibility = View.GONE
         binding.pageContentStack.removeAllViews()
@@ -1521,7 +1563,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
 
     private fun showHtmlContent(pageIndex: Int) {
         dismissWordLookup(resumeNarration = false)
-        stopWordSelection()
+        stopWordSelection(resumeNarration = false)
         binding.nativeContentContainer.visibility = View.GONE
         binding.chapterWebView.visibility = View.VISIBLE
         val epoch = narrationGeneration
@@ -1756,14 +1798,37 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         if (narrationData != null && narrationEnabled) binding.narrationStatus.text = "正在准备朗读…"
     }
 
+    private fun isHomeConfirmVisible(): Boolean =
+        binding.homeConfirmOverlay.visibility == View.VISIBLE
+
+    private fun isNarrationHeldByOverlay(): Boolean =
+        ReaderWordLookupNarration.shouldHoldNarration(
+            selectingWords = selectingWords,
+            lookupPopupVisible = binding.wordLookupPanel.visibility == View.VISIBLE,
+            homeConfirmVisible = isHomeConfirmVisible()
+        )
+
     private fun pauseNarration(keepHighlight: Boolean = false) {
         narrationResumeJob?.cancel()
+        val isComplete = narrationState == ReaderNarrationPlayer.State.COMPLETE
+        val isActivelyRunning = narrationStartedGeneration == narrationGeneration
         narrationRange?.let { range ->
-            narrationResumePosition = (narrationPlayer?.positionMs ?: range.startMs).coerceIn(range.startMs, range.endMs)
+            narrationResumePosition = ReaderWordLookupNarration.nextResumePositionMs(
+                range = range,
+                currentPositionMs = narrationPlayer?.positionMs,
+                existingResumeMs = narrationResumePosition,
+                isActivelyRunning = isActivelyRunning,
+                isComplete = isComplete
+            )
         }
+        if (isComplete) return
         narrationPlayer?.stop(); narrationStartedGeneration = -1
-        narrationState = ReaderNarrationPlayer.State.PAUSED
-        if (narrationData != null && narrationEnabled) binding.narrationStatus.text = "朗读已暂停"
+        if (narrationState != ReaderNarrationPlayer.State.ERROR) {
+            narrationState = ReaderNarrationPlayer.State.PAUSED
+            if (narrationData != null && narrationEnabled && narrationRange != null) {
+                binding.narrationStatus.text = "朗读已暂停"
+            }
+        }
         if (keepHighlight && narrationHighlight != null) {
             renderNarrationHighlight(narrationHighlight, paused = true)
         } else {
@@ -1771,11 +1836,24 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         }
     }
 
+    private fun scheduleNarrationResume() {
+        if (narrationState == ReaderNarrationPlayer.State.COMPLETE ||
+            narrationState == ReaderNarrationPlayer.State.ERROR) return
+        val epoch = narrationGeneration
+        narrationResumeJob?.cancel()
+        narrationResumeJob = lifecycleScope.launch {
+            kotlinx.coroutines.delay(180)
+            if (epoch == narrationGeneration && !isNarrationHeldByOverlay()) {
+                playCurrentNarration(force = true)
+            }
+        }
+    }
+
     private fun playCurrentNarration(force: Boolean = false) {
         val data = narrationData ?: return
         if (!narrationEnabled || isFinishing || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
             SyncService.authorizedSessionBook.value != bookId ||
-            binding.wordLookupPanel.visibility == View.VISIBLE || !ReadingGateGuards.canEnterReader(readingControlCoordinator.currentState())) return
+            isNarrationHeldByOverlay() || !ReadingGateGuards.canEnterReader(readingControlCoordinator.currentState())) return
         val page = narrationPage ?: return
         val timeline = runCatching { ReaderNarrationTimeline.pageTimeline(data, page, narrationSources) }.getOrNull()
         val range = timeline?.range
@@ -2120,7 +2198,19 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
 
     private fun startWordSelection() {
         if (isMenuVisible) hideMenu()
+        if (activeRenderMode == ReaderRenderMode.NATIVE) {
+            selectingWords = true
+            if (!nativeWords.move(0)) {
+                selectingWords = false
+                Toast.makeText(this, "本页没有可选的英文单词", Toast.LENGTH_SHORT).show()
+                return
+            }
+            pauseNarration(keepHighlight = true)
+            showWordSelectionHint()
+            return
+        }
         selectingWords = true
+        pauseNarration(keepHighlight = true)
         showWordSelectionHint()
         moveWordSelection(0)
     }
@@ -2146,11 +2236,22 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         }
     }
 
-    private fun stopWordSelection() {
+    private fun stopWordSelection(resumeNarration: Boolean = true) {
+        val wasActive = isNarrationHeldByOverlay()
         selectingWords = false
         nativeWords.clearHighlight()
         binding.chapterWebView.evaluateJavascript("window.__readbookWordClear && window.__readbookWordClear()", null)
         binding.wordSelectionHint.visibility = View.GONE
+        if (ReaderWordLookupNarration.shouldResumeAfterExit(
+                wasActive = wasActive,
+                selectingWords = selectingWords,
+                lookupPopupVisible = binding.wordLookupPanel.visibility == View.VISIBLE,
+                allowResume = resumeNarration,
+                homeConfirmVisible = isHomeConfirmVisible()
+            )
+        ) {
+            scheduleNarrationResume()
+        }
     }
 
     private fun showWordLookup(selection: ReaderWordSelection) {
@@ -2194,7 +2295,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     private fun dismissWordLookup(resumeNarration: Boolean = true) {
-        val wasVisible = binding.wordLookupPanel.visibility == View.VISIBLE
+        val wasActive = isNarrationHeldByOverlay()
         val started = SystemClock.uptimeMillis()
         ++lookupGeneration
         binding.wordLookupPanel.visibility = View.GONE
@@ -2203,15 +2304,65 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         wordAudioPlayer?.stop()
         lookupRequest = null
         binding.root.requestFocus()
-        if (wasVisible && resumeNarration) {
-            val epoch = narrationGeneration
-            narrationResumeJob?.cancel()
-            narrationResumeJob = lifecycleScope.launch {
-                kotlinx.coroutines.delay(180)
-                if (epoch == narrationGeneration) playCurrentNarration(force = true)
-            }
+        if (ReaderWordLookupNarration.shouldResumeAfterExit(
+                wasActive = wasActive,
+                selectingWords = selectingWords,
+                lookupPopupVisible = binding.wordLookupPanel.visibility == View.VISIBLE,
+                allowResume = resumeNarration,
+                homeConfirmVisible = isHomeConfirmVisible()
+            )
+        ) {
+            scheduleNarrationResume()
         }
         if (com.readbook.tv.BuildConfig.DEBUG) Log.i("ReaderInputTiming", "popup dismissed elapsed=${SystemClock.uptimeMillis() - started}")
+    }
+
+    private fun showHomeConfirm() {
+        if (isHomeConfirmVisible()) return
+        if (isMenuVisible) hideMenu()
+        pauseNarration(keepHighlight = true)
+        wordAudioJob?.cancel()
+        wordAudioPlayer?.stop()
+        binding.homeConfirmOverlay.visibility = View.VISIBLE
+        binding.homeConfirmOverlay.bringToFront()
+        binding.homeConfirmStay.requestFocus()
+    }
+
+    private fun dismissHomeConfirm(resumeNarration: Boolean = true) {
+        val wasActive = isNarrationHeldByOverlay()
+        binding.homeConfirmOverlay.visibility = View.GONE
+        if (binding.wordLookupPanel.visibility == View.VISIBLE) {
+            binding.wordLookupPanel.requestFocus()
+        } else {
+            binding.root.requestFocus()
+        }
+        if (ReaderWordLookupNarration.shouldResumeAfterExit(
+                wasActive = wasActive,
+                selectingWords = selectingWords,
+                lookupPopupVisible = binding.wordLookupPanel.visibility == View.VISIBLE,
+                allowResume = resumeNarration,
+                homeConfirmVisible = isHomeConfirmVisible()
+            )
+        ) {
+            scheduleNarrationResume()
+        }
+    }
+
+    private fun confirmReturnHome() {
+        dismissHomeConfirm(resumeNarration = false)
+        narrationPlayer?.stop()
+        wordAudioJob?.cancel()
+        wordAudioPlayer?.stop()
+        homeLauncherAction()
+    }
+
+    private fun launchTvHome() {
+        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(homeIntent) }
+            .onFailure { Log.w(TAG, "failed to open launcher: ${it.message}") }
     }
 
     private fun playWordAudio(request: WordLookupRequest, generation: Int) {

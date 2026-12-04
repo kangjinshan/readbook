@@ -39,4 +39,8 @@
     <string name="shelf_progress_percent">%1$d%%</string>
     <string name="shelf_not_started">未开始阅读</string>
     <string name="shelf_exit_hint">再按一次返回键退出应用</string>
+    <string name="home_confirm_title">返回电视桌面？</string>
+    <string name="home_confirm_message">当前正在阅读，确认要离开阅读并返回桌面吗？</string>
+    <string name="home_confirm_stay">继续阅读</string>
+    <string name="home_confirm_leave">返回桌面</string>
 </resources>

@@ -454,4 +454,97 @@
         </com.readbook.tv.ui.reader.ReaderDefinitionScrollView>
     </LinearLayout>
 
+    <FrameLayout
+        android:id="@+id/homeConfirmOverlay"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="#99000000"
+        android:clickable="true"
+        android:elevation="20dp"
+        android:focusable="false"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <LinearLayout
+            android:id="@+id/homeConfirmPanel"
+            android:layout_width="500dp"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:background="@drawable/home_confirm_card"
+            android:clickable="true"
+            android:focusable="false"
+            android:orientation="vertical"
+            android:padding="28dp">
+
+            <TextView
+                android:id="@+id/homeConfirmTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/home_confirm_title"
+                android:textColor="@color/white"
+                android:textSize="26sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/homeConfirmMessage"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:lineSpacingMultiplier="1.2"
+                android:text="@string/home_confirm_message"
+                android:textColor="#D6E0EA"
+                android:textSize="19sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="24dp"
+                android:gravity="end"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/homeConfirmStay"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:background="@drawable/home_confirm_button_selector"
+                    android:focusable="true"
+                    android:focusableInTouchMode="true"
+                    android:minWidth="136dp"
+                    android:nextFocusDown="@id/homeConfirmStay"
+                    android:nextFocusLeft="@id/homeConfirmStay"
+                    android:nextFocusRight="@id/homeConfirmLeave"
+                    android:nextFocusUp="@id/homeConfirmStay"
+                    android:paddingStart="24dp"
+                    android:paddingEnd="24dp"
+                    android:text="@string/home_confirm_stay"
+                    android:textColor="@color/white"
+                    android:textSize="19sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/homeConfirmLeave"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:layout_marginStart="16dp"
+                    android:background="@drawable/home_confirm_button_selector"
+                    android:focusable="true"
+                    android:focusableInTouchMode="true"
+                    android:minWidth="136dp"
+                    android:nextFocusDown="@id/homeConfirmLeave"
+                    android:nextFocusLeft="@id/homeConfirmStay"
+                    android:nextFocusRight="@id/homeConfirmLeave"
+                    android:nextFocusUp="@id/homeConfirmLeave"
+                    android:paddingStart="24dp"
+                    android:paddingEnd="24dp"
+                    android:text="@string/home_confirm_leave"
+                    android:textColor="@color/white"
+                    android:textSize="19sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+    </FrameLayout>
+
 </androidx.constraintlayout.widget.ConstraintLayout>

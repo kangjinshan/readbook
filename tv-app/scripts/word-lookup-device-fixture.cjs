@@ -6,6 +6,7 @@ const path = require('node:path');
 const book = process.env.READER_QA_BOOK_JSON ? JSON.parse(fs.readFileSync(process.env.READER_QA_BOOK_JSON, 'utf8')) :
   { content: 'Harry apple river slow retry', startPage: 1, endPage: 1 };
 const policy = { dailyLimitMinutes: 120, continuousLimitMinutes: 45, restMinutes: 15,
+  forbiddenStartTime: '00:00', forbiddenEndTime: '00:00',
   allowedFontSizes: ['small', 'medium', 'large'], allowedThemes: ['yellow', 'white', 'dark'] };
 const lookups = new Map(), attempts = new Map();
 http.createServer(async (req, res) => {

@@ -3,6 +3,7 @@ package com.readbook.tv.ui.reader
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.View
 import android.webkit.WebView
 import androidx.test.core.app.ActivityScenario
@@ -30,6 +31,12 @@ class ReaderNarrationPlayerDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val app get() = context.applicationContext as ReadBookApp
+    private fun ensureReadingPolicyUnrestricted() {
+        app.preferenceManager.forbiddenStartTime = "00:00"
+        app.preferenceManager.forbiddenEndTime = "00:00"
+        app.readingControlCoordinator.handlePolicySynced()
+        app.readingControlCoordinator.recheck()
+    }
     private fun silence(): File {
         val size=8000*2*6
         val b=ByteBuffer.allocate(size+44).order(ByteOrder.LITTLE_ENDIAN)
@@ -60,6 +67,12 @@ class ReaderNarrationPlayerDeviceTest {
         Thread.sleep(250)
         File(app.getExternalFilesDir(null), "$name.png").outputStream().use {
             instrumentation.uiAutomation.takeScreenshot().compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+    }
+    private fun key(scenario: ActivityScenario<ReaderActivity>, code: Int) {
+        scenario.onActivity {
+            it.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+            it.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
         }
     }
     @Test fun rapidPageChangesPlayOnlyLatestRangeAndStopAtItsEnd() {
@@ -127,6 +140,7 @@ class ReaderNarrationPlayerDeviceTest {
             "Requires isolated device fixture build",
             BuildConfig.DEFAULT_BASE_URL == "http://127.0.0.1:8896/"
         )
+        ensureReadingPolicyUnrestricted()
         val id = 90019L
         val html = "<p>\"My name is Nate the Great,\" he said. I work alone on Mr. Fang's big case!</p>" +
             "<p>I left a short note for my mother and stepped into the morning rain.</p>"
@@ -246,6 +260,289 @@ class ReaderNarrationPlayerDeviceTest {
             assertEquals(0, cleared.getInt("w"))
         }
         } finally {
+            runBlocking {
+                app.database.chapterDao().deleteChaptersByBookId(id)
+                app.database.bookDao().deleteBookById(id)
+            }
+        }
+    }
+
+    @Test fun enteringWordSelectionPausesNarrationAndResumesOnlyAfterExiting() {
+        org.junit.Assume.assumeTrue(
+            "Requires isolated device fixture build",
+            BuildConfig.DEFAULT_BASE_URL == "http://127.0.0.1:8896/"
+        )
+        ensureReadingPolicyUnrestricted()
+        val id = 90020L
+        val html = "<p>Harry apple river slow retry.</p>"
+        val audioFile = silence()
+        runBlocking {
+            app.database.bookDao().insertBook(Book(id, "Narration Word Pause QA", null, null, 1, 1, downloaded = true))
+            app.database.chapterDao().insertChapters(listOf(Chapter(
+                id, id, 0, "Chapter 1", 1, 1,
+                content = "Harry apple river slow retry.",
+                renderMode = "webview",
+                renderBaseUrl = "http://127.0.0.1/",
+                renderHtml = html,
+                downloaded = true
+            )))
+        }
+        try {
+            ActivityScenario.launch<ReaderActivity>(
+                Intent(app, ReaderActivity::class.java)
+                    .putExtra(ReaderActivity.EXTRA_BOOK_ID, id)
+                    .putExtra(ReaderActivity.EXTRA_BOOK_TITLE, "Narration Word Pause QA")
+                    .putExtra(ReaderActivity.EXTRA_TOTAL_PAGES, 1)
+            ).use { scenario ->
+                val stateField = ReaderActivity::class.java.getDeclaredField("narrationState").apply { isAccessible = true }
+                val resumePosField = ReaderActivity::class.java.getDeclaredField("narrationResumePosition").apply { isAccessible = true }
+                val selectingField = ReaderActivity::class.java.getDeclaredField("selectingWords").apply { isAccessible = true }
+                val playerField = ReaderActivity::class.java.getDeclaredField("narrationPlayer").apply { isAccessible = true }
+                val dataField = ReaderActivity::class.java.getDeclaredField("narrationData").apply { isAccessible = true }
+                val fileField = ReaderActivity::class.java.getDeclaredField("narrationFile").apply { isAccessible = true }
+                val playMethod = ReaderActivity::class.java.getDeclaredMethod("playCurrentNarration", Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible = true }
+
+                await {
+                    var ready = false
+                    scenario.onActivity {
+                        ready = it.findViewById<View>(R.id.loadingIndicator).visibility != View.VISIBLE &&
+                            com.readbook.tv.service.SyncService.authorizedSessionBook.value == id
+                    }
+                    ready && js(scenario, "!!document.querySelector('[data-narration-word]')") == "true"
+                }
+
+                val pageJson = JSONObject(js(scenario, "window.__readbookNarrationPage()"))
+                val allWords = pageJson.getJSONArray("words")
+                val cues = (0 until allWords.length()).map { idx ->
+                    val pair = allWords.getJSONArray(idx)
+                    NarrationCue(pair.getInt(1), 500L + idx * 900L, 500L + idx * 900L + 800L)
+                }
+                val narrationData = BookNarrationData(
+                    available = true,
+                    schemaVersion = 1,
+                    bookId = id,
+                    audioUrl = "api/tv/books/$id/narration/audio/" + "b".repeat(64),
+                    audioSha256 = "b".repeat(64),
+                    durationMs = 6000L,
+                    chapters = listOf(NarrationChapter(0, ReaderNarrationTimeline.sourceHash(html), cues, emptyList()))
+                )
+                scenario.onActivity { activity ->
+                    dataField.set(activity, narrationData)
+                    fileField.set(activity, audioFile)
+                    playMethod.invoke(activity, true)
+                }
+
+                await {
+                    var playingPastStart = false
+                    scenario.onActivity { activity ->
+                        val state = stateField.get(activity) as ReaderNarrationPlayer.State
+                        val player = playerField.get(activity) as? ReaderNarrationPlayer
+                        playingPastStart = state == ReaderNarrationPlayer.State.PLAYING && (player?.positionMs ?: 0L) >= 700L
+                    }
+                    playingPastStart
+                }
+
+                // Pressing OK enters word selection and immediately pauses narration.
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                var pausedPosition = 0L
+                scenario.onActivity { activity ->
+                    assertTrue(selectingField.getBoolean(activity))
+                    assertEquals(ReaderNarrationPlayer.State.PAUSED, stateField.get(activity))
+                    pausedPosition = (resumePosField.get(activity) as? Long) ?: -1L
+                    assertTrue("Expected saved resume position >= 700, got $pausedPosition", pausedPosition >= 700L)
+                }
+                Thread.sleep(320)
+                scenario.onActivity { activity ->
+                    assertEquals(ReaderNarrationPlayer.State.PAUSED, stateField.get(activity))
+                }
+
+                // Moving and opening definition popup keeps narration paused at the same position.
+                key(scenario, KeyEvent.KEYCODE_DPAD_RIGHT)
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                await {
+                    var visible = false
+                    scenario.onActivity { visible = it.findViewById<View>(R.id.wordLookupPanel).visibility == View.VISIBLE }
+                    visible
+                }
+                scenario.onActivity { activity ->
+                    assertEquals(ReaderNarrationPlayer.State.PAUSED, stateField.get(activity))
+                    assertEquals(pausedPosition, resumePosField.get(activity))
+                }
+
+                // First Back dismisses popup while staying in word selection; narration stays paused.
+                key(scenario, KeyEvent.KEYCODE_BACK)
+                Thread.sleep(320)
+                scenario.onActivity { activity ->
+                    assertEquals(View.GONE, activity.findViewById<View>(R.id.wordLookupPanel).visibility)
+                    assertTrue(selectingField.getBoolean(activity))
+                    assertEquals(ReaderNarrationPlayer.State.PAUSED, stateField.get(activity))
+                }
+
+                // Second Back exits word selection and resumes narration from the paused position.
+                key(scenario, KeyEvent.KEYCODE_BACK)
+                await {
+                    var resumed = false
+                    scenario.onActivity { activity ->
+                        val state = stateField.get(activity) as ReaderNarrationPlayer.State
+                        val player = playerField.get(activity) as? ReaderNarrationPlayer
+                        resumed = !selectingField.getBoolean(activity) &&
+                            state == ReaderNarrationPlayer.State.PLAYING &&
+                            (player?.positionMs ?: 0L) >= pausedPosition - 50L
+                    }
+                    resumed
+                }
+            }
+        } finally {
+            audioFile.delete()
+            runBlocking {
+                app.database.chapterDao().deleteChaptersByBookId(id)
+                app.database.bookDao().deleteBookById(id)
+            }
+        }
+    }
+
+    @Test fun homePromptShowsConfirmDialogPausesNarrationAndHandlesStayOrLeave() {
+        org.junit.Assume.assumeTrue(
+            "Requires isolated device fixture build",
+            BuildConfig.DEFAULT_BASE_URL == "http://127.0.0.1:8896/"
+        )
+        ensureReadingPolicyUnrestricted()
+        val id = 90021L
+        val html = "<p>Harry apple river slow retry.</p>"
+        val audioFile = silence()
+        runBlocking {
+            app.database.bookDao().insertBook(Book(id, "Home Confirm QA", null, null, 1, 1, downloaded = true))
+            app.database.chapterDao().insertChapters(listOf(Chapter(
+                id, id, 0, "Chapter 1", 1, 1,
+                content = "Harry apple river slow retry.",
+                renderMode = "webview",
+                renderBaseUrl = "http://127.0.0.1/",
+                renderHtml = html,
+                downloaded = true
+            )))
+        }
+        try {
+            ActivityScenario.launch<ReaderActivity>(
+                Intent(app, ReaderActivity::class.java)
+                    .putExtra(ReaderActivity.EXTRA_BOOK_ID, id)
+                    .putExtra(ReaderActivity.EXTRA_BOOK_TITLE, "Home Confirm QA")
+                    .putExtra(ReaderActivity.EXTRA_TOTAL_PAGES, 1)
+            ).use { scenario ->
+                val stateField = ReaderActivity::class.java.getDeclaredField("narrationState").apply { isAccessible = true }
+                val selectingField = ReaderActivity::class.java.getDeclaredField("selectingWords").apply { isAccessible = true }
+                val playerField = ReaderActivity::class.java.getDeclaredField("narrationPlayer").apply { isAccessible = true }
+                val dataField = ReaderActivity::class.java.getDeclaredField("narrationData").apply { isAccessible = true }
+                val fileField = ReaderActivity::class.java.getDeclaredField("narrationFile").apply { isAccessible = true }
+                val playMethod = ReaderActivity::class.java.getDeclaredMethod("playCurrentNarration", Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible = true }
+                var launchedHomeCount = 0
+
+                await {
+                    var ready = false
+                    scenario.onActivity {
+                        ready = it.findViewById<View>(R.id.loadingIndicator).visibility != View.VISIBLE &&
+                            com.readbook.tv.service.SyncService.authorizedSessionBook.value == id
+                    }
+                    ready && js(scenario, "!!document.querySelector('[data-narration-word]')") == "true"
+                }
+
+                val pageJson = JSONObject(js(scenario, "window.__readbookNarrationPage()"))
+                val allWords = pageJson.getJSONArray("words")
+                val cues = (0 until allWords.length()).map { idx ->
+                    val pair = allWords.getJSONArray(idx)
+                    NarrationCue(pair.getInt(1), 500L + idx * 900L, 500L + idx * 900L + 800L)
+                }
+                val narrationData = BookNarrationData(
+                    available = true,
+                    schemaVersion = 1,
+                    bookId = id,
+                    audioUrl = "api/tv/books/$id/narration/audio/" + "c".repeat(64),
+                    audioSha256 = "c".repeat(64),
+                    durationMs = 6000L,
+                    chapters = listOf(NarrationChapter(0, ReaderNarrationTimeline.sourceHash(html), cues, emptyList()))
+                )
+                scenario.onActivity { activity ->
+                    activity.homeLauncherAction = { launchedHomeCount++ }
+                    dataField.set(activity, narrationData)
+                    fileField.set(activity, audioFile)
+                    playMethod.invoke(activity, true)
+                }
+
+                await {
+                    var playing = false
+                    scenario.onActivity { activity ->
+                        val state = stateField.get(activity) as ReaderNarrationPlayer.State
+                        val player = playerField.get(activity) as? ReaderNarrationPlayer
+                        playing = state == ReaderNarrationPlayer.State.PLAYING && (player?.positionMs ?: 0L) >= 700L
+                    }
+                    playing
+                }
+
+                // Home prompt opens confirmation dialog focused on "继续阅读" and pauses narration.
+                key(scenario, ReaderActivity.KEYCODE_HOME_CONFIRM_PROMPT)
+                scenario.onActivity { activity ->
+                    assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.homeConfirmOverlay).visibility)
+                    assertTrue(activity.findViewById<View>(R.id.homeConfirmStay).hasFocus())
+                    assertEquals(ReaderNarrationPlayer.State.PAUSED, stateField.get(activity))
+                }
+                screenshot("reader-home-confirm")
+
+                // Repeated Home press while dialog is open stays on dialog and does not leave.
+                key(scenario, ReaderActivity.KEYCODE_HOME_CONFIRM_PROMPT)
+                scenario.onActivity { activity ->
+                    assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.homeConfirmOverlay).visibility)
+                    assertEquals(0, launchedHomeCount)
+                }
+
+                // Back dismisses confirmation dialog and resumes narration.
+                key(scenario, KeyEvent.KEYCODE_BACK)
+                scenario.onActivity { activity ->
+                    assertEquals(View.GONE, activity.findViewById<View>(R.id.homeConfirmOverlay).visibility)
+                    assertFalse(activity.isFinishing)
+                }
+                await {
+                    var resumed = false
+                    scenario.onActivity { resumed = stateField.get(it) == ReaderNarrationPlayer.State.PLAYING }
+                    resumed
+                }
+
+                // If Home is pressed during word selection, staying keeps narration paused until word selection exits.
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                key(scenario, ReaderActivity.KEYCODE_HOME_CONFIRM_PROMPT)
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                Thread.sleep(320)
+                scenario.onActivity { activity ->
+                    assertEquals(View.GONE, activity.findViewById<View>(R.id.homeConfirmOverlay).visibility)
+                    assertTrue(selectingField.getBoolean(activity))
+                    assertEquals(ReaderNarrationPlayer.State.PAUSED, stateField.get(activity))
+                    assertEquals(0, launchedHomeCount)
+                }
+                key(scenario, KeyEvent.KEYCODE_BACK)
+                await {
+                    var resumed = false
+                    scenario.onActivity { resumed = stateField.get(it) == ReaderNarrationPlayer.State.PLAYING }
+                    resumed
+                }
+
+                // Choosing "返回桌面" invokes the TV Home launcher action and keeps narration stopped.
+                key(scenario, ReaderActivity.KEYCODE_HOME_CONFIRM_PROMPT)
+                key(scenario, KeyEvent.KEYCODE_DPAD_RIGHT)
+                scenario.onActivity { activity ->
+                    assertTrue(activity.findViewById<View>(R.id.homeConfirmLeave).hasFocus())
+                }
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                scenario.onActivity { activity ->
+                    assertEquals(View.GONE, activity.findViewById<View>(R.id.homeConfirmOverlay).visibility)
+                    assertEquals(1, launchedHomeCount)
+                }
+                Thread.sleep(320)
+                scenario.onActivity { activity ->
+                    assertEquals(ReaderNarrationPlayer.State.PAUSED, stateField.get(activity))
+                }
+            }
+        } finally {
+            audioFile.delete()
             runBlocking {
                 app.database.chapterDao().deleteChaptersByBookId(id)
                 app.database.bookDao().deleteBookById(id)
