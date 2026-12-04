@@ -106,6 +106,9 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     private var narrationStartedGeneration = -1
     private var narrationResumePosition: Long? = null
     private var narrationRange: NarrationRange? = null
+    private var narrationTimeline: NarrationPageTimeline? = null
+    private var narrationHighlight: NarrationHighlight? = null
+    private var narrationHighlightPaused = false
     private val wordSelectionScript by lazy { assets.open("reader-word-selection.js").bufferedReader().use { it.readText() } }
 
     private var bookId: Long = 0
@@ -1062,6 +1065,55 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                 #chapter-content .readbook-illustration img {
                   width: auto; height: auto; max-width: 100%; max-height: 100%; object-fit: contain;
                 }
+                #readbook-narration-overlay {
+                  position: absolute;
+                  inset: 0;
+                  pointer-events: none;
+                  z-index: 2;
+                  mix-blend-mode: multiply;
+                  isolation: isolate;
+                }
+                .readbook-narration-sentence-layer,
+                .readbook-narration-word-layer {
+                  position: absolute;
+                  inset: 0;
+                  transition: opacity 160ms ease;
+                }
+                .readbook-narration-sentence-layer {
+                  opacity: 0.46;
+                }
+                .readbook-narration-word-layer {
+                  opacity: 0.90;
+                }
+                #readbook-narration-overlay.is-paused .readbook-narration-sentence-layer {
+                  opacity: 0.28;
+                }
+                #readbook-narration-overlay.is-paused .readbook-narration-word-layer {
+                  opacity: 0;
+                }
+                .readbook-narration-sentence-box {
+                  position: absolute;
+                  border-radius: 6px;
+                  background: #FCE69C;
+                }
+                .readbook-narration-word-box {
+                  position: absolute;
+                  border-radius: 5px;
+                  background: #FFD05B;
+                  box-shadow: inset 0 -3px 0 #D97B0B;
+                }
+                .readbook-narration-word-box.is-gliding {
+                  transition: left 68ms ease-out, width 68ms ease-out;
+                }
+                img.readbook-narration-image-active {
+                  outline: 3px solid rgba(217, 130, 12, 0.72);
+                  outline-offset: 4px;
+                  border-radius: 8px;
+                  transition: outline-color 160ms ease;
+                }
+                img.readbook-narration-image-paused {
+                  outline-color: rgba(217, 130, 12, 0.32);
+                }
               </style>
               <script>$paginationScript</script>
               <script>$wordSelectionScript</script>
@@ -1484,7 +1536,20 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                     require(values.length() <= 5000)
                     return (0 until values.length()).map { val pair = values.getJSONArray(it); NarrationKey(pair.getInt(0), pair.getInt(1)) }
                 }
-                NarrationPage(keys("words"), keys("images"))
+                val sentences = if (json.has("sentences")) {
+                    val items = json.getJSONArray("sentences")
+                    require(items.length() <= 2000)
+                    (0 until items.length()).map { index ->
+                        val obj = items.getJSONObject(index)
+                        val wordPairs = obj.getJSONArray("words")
+                        val wordKeys = (0 until wordPairs.length()).map { i ->
+                            val pair = wordPairs.getJSONArray(i)
+                            NarrationKey(pair.getInt(0), pair.getInt(1))
+                        }
+                        NarrationSentence(obj.getInt("id"), wordKeys)
+                    }
+                } else emptyList()
+                NarrationPage(keys("words"), keys("images"), sentences)
             }.getOrNull()
             playCurrentNarration()
         }
@@ -1634,7 +1699,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 SyncService.authorizedSessionBook.collect { authorizedBook ->
                     if (authorizedBook == bookId) playCurrentNarration()
-                    else { narrationPlayer?.stop(); narrationStartedGeneration = -1 }
+                    else { narrationPlayer?.stop(); narrationStartedGeneration = -1; clearNarrationHighlight() }
                 }
             }
         }
@@ -1677,6 +1742,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             narrationPlayer?.stop(); narrationStartedGeneration = -1
             narrationState = ReaderNarrationPlayer.State.PAUSED
             binding.narrationStatus.text = "自动朗读已关闭"
+            clearNarrationHighlight()
         } else if (narrationFile == null) startNarrationLoading()
         else playCurrentNarration(force = true)
     }
@@ -1685,10 +1751,12 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         narrationResumeJob?.cancel()
         narrationGeneration++; narrationStartedGeneration = -1
         narrationPlayer?.stop(); narrationPage = null; narrationRange = null; narrationResumePosition = null
+        narrationTimeline = null
+        clearNarrationHighlight()
         if (narrationData != null && narrationEnabled) binding.narrationStatus.text = "正在准备朗读…"
     }
 
-    private fun pauseNarration() {
+    private fun pauseNarration(keepHighlight: Boolean = false) {
         narrationResumeJob?.cancel()
         narrationRange?.let { range ->
             narrationResumePosition = (narrationPlayer?.positionMs ?: range.startMs).coerceIn(range.startMs, range.endMs)
@@ -1696,6 +1764,11 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         narrationPlayer?.stop(); narrationStartedGeneration = -1
         narrationState = ReaderNarrationPlayer.State.PAUSED
         if (narrationData != null && narrationEnabled) binding.narrationStatus.text = "朗读已暂停"
+        if (keepHighlight && narrationHighlight != null) {
+            renderNarrationHighlight(narrationHighlight, paused = true)
+        } else {
+            clearNarrationHighlight()
+        }
     }
 
     private fun playCurrentNarration(force: Boolean = false) {
@@ -1704,29 +1777,96 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             SyncService.authorizedSessionBook.value != bookId ||
             binding.wordLookupPanel.visibility == View.VISIBLE || !ReadingGateGuards.canEnterReader(readingControlCoordinator.currentState())) return
         val page = narrationPage ?: return
-        val range = runCatching { ReaderNarrationTimeline.range(data, page, narrationSources) }.getOrNull()
+        val timeline = runCatching { ReaderNarrationTimeline.pageTimeline(data, page, narrationSources) }.getOrNull()
+        val range = timeline?.range
+        narrationTimeline = timeline
         narrationRange = range
-        if (range == null) { binding.narrationStatus.text = "本页无对应朗读"; return }
+        if (timeline == null || range == null) {
+            clearNarrationHighlight()
+            binding.narrationStatus.text = "本页无对应朗读"
+            return
+        }
         val file = narrationFile ?: return
         if (!force && narrationStartedGeneration == narrationGeneration) return
         val resumeAt = narrationResumePosition
         if (resumeAt != null && resumeAt >= range.endMs) {
+            clearNarrationHighlight()
             narrationState = ReaderNarrationPlayer.State.COMPLETE; binding.narrationStatus.text = "本页已读完 · 点击重播"; return
         }
         val actual = range.copy(startMs = resumeAt?.coerceIn(range.startMs, range.endMs - 1) ?: range.startMs)
         narrationResumePosition = null
         narrationStartedGeneration = narrationGeneration
-        val player = narrationPlayer ?: ReaderNarrationPlayer(this) { state ->
-            narrationState = state
-            binding.narrationStatus.text = when (state) {
-                ReaderNarrationPlayer.State.LOADING -> "正在准备朗读…"
-                ReaderNarrationPlayer.State.PLAYING -> "朗读中 · 点击暂停"
-                ReaderNarrationPlayer.State.COMPLETE -> "本页已读完 · 点击重播"
-                ReaderNarrationPlayer.State.PAUSED -> "朗读已暂停 · 点击播放"
-                ReaderNarrationPlayer.State.ERROR -> "朗读暂不可用 · 点击重试"
+        val player = narrationPlayer ?: ReaderNarrationPlayer(
+            context = this,
+            onState = { state ->
+                narrationState = state
+                binding.narrationStatus.text = when (state) {
+                    ReaderNarrationPlayer.State.LOADING -> "正在准备朗读…"
+                    ReaderNarrationPlayer.State.PLAYING -> "朗读中 · 点击暂停"
+                    ReaderNarrationPlayer.State.COMPLETE -> "本页已读完 · 点击重播"
+                    ReaderNarrationPlayer.State.PAUSED -> "朗读已暂停 · 点击播放"
+                    ReaderNarrationPlayer.State.ERROR -> "朗读暂不可用 · 点击重试"
+                }
+                when (state) {
+                    ReaderNarrationPlayer.State.COMPLETE,
+                    ReaderNarrationPlayer.State.ERROR -> clearNarrationHighlight()
+                    ReaderNarrationPlayer.State.PAUSED -> {
+                        if (narrationHighlight != null) renderNarrationHighlight(narrationHighlight, paused = true)
+                    }
+                    else -> Unit
+                }
+            },
+            onPosition = { positionMs ->
+                updateNarrationHighlight(positionMs)
             }
-        }.also { narrationPlayer = it }
+        ).also { narrationPlayer = it }
         player.play(file, actual)
+    }
+
+    private fun updateNarrationHighlight(positionMs: Long) {
+        if (isFinishing || activeRenderMode != ReaderRenderMode.XHTML) return
+        val timeline = narrationTimeline ?: return
+        val next = ReaderNarrationTimeline.highlightAt(timeline, positionMs)
+        if (next == narrationHighlight && !narrationHighlightPaused) return
+        renderNarrationHighlight(next, paused = false)
+    }
+
+    private fun renderNarrationHighlight(highlight: NarrationHighlight?, paused: Boolean) {
+        if (highlight == null) {
+            clearNarrationHighlight()
+            return
+        }
+        if (highlight == narrationHighlight && paused == narrationHighlightPaused) return
+        narrationHighlight = highlight
+        narrationHighlightPaused = paused
+        if (activeRenderMode != ReaderRenderMode.XHTML || isFinishing) return
+        val payload = JSONObject().apply {
+            highlight.sentenceId?.let { put("sentenceId", it) }
+            put("words", org.json.JSONArray().apply {
+                highlight.words.forEach { key ->
+                    put(org.json.JSONArray().put(key.chapterIndex).put(key.index))
+                }
+            })
+            highlight.image?.let { img ->
+                put("image", org.json.JSONArray().put(img.chapterIndex).put(img.index))
+            }
+            put("paused", paused)
+        }
+        binding.chapterWebView.evaluateJavascript(
+            "window.__readbookNarrationHighlight && window.__readbookNarrationHighlight($payload)",
+            null
+        )
+    }
+
+    private fun clearNarrationHighlight() {
+        val hadHighlight = narrationHighlight != null || narrationHighlightPaused
+        narrationHighlight = null
+        narrationHighlightPaused = false
+        if (!hadHighlight || activeRenderMode != ReaderRenderMode.XHTML || isFinishing) return
+        binding.chapterWebView.evaluateJavascript(
+            "window.__readbookNarrationClear && window.__readbookNarrationClear()",
+            null
+        )
     }
 
     private fun loadBookmarks() {
@@ -2022,7 +2162,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     private fun performWordLookup(request: WordLookupRequest) {
-        pauseNarration()
+        pauseNarration(keepHighlight = true)
         lookupJob?.cancel()
         wordAudioJob?.cancel()
         wordAudioPlayer?.stop()

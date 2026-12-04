@@ -30,4 +30,109 @@ class ReaderNarrationTimelineTest {
             assertNull(ReaderNarrationTimeline.audioUrl("https://books.test/",74,data.copy(audioUrl=url)))
         assertNull(ReaderNarrationTimeline.audioUrl("https://books.test/",75,data))
     }
+
+    @Test fun `page timeline resolves active sentence and word with gap bridging`() {
+        val page = NarrationPage(
+            words = listOf(NarrationKey(10, 0), NarrationKey(10, 1), NarrationKey(10, 2), NarrationKey(10, 3), NarrationKey(10, 4)),
+            images = emptyList(),
+            sentences = listOf(
+                NarrationSentence(0, listOf(NarrationKey(10, 0), NarrationKey(10, 1))),
+                NarrationSentence(1, listOf(NarrationKey(10, 2), NarrationKey(10, 3), NarrationKey(10, 4)))
+            )
+        )
+        val timeline = ReaderNarrationTimeline.pageTimeline(data, page, mapOf(10 to "source"))!!
+        assertEquals(2, timeline.sentences.size)
+        assertEquals(1000L, timeline.sentences[0].startMs)
+        assertEquals(2000L, timeline.sentences[0].endMs)
+        assertEquals(2100L, timeline.sentences[1].startMs)
+        assertEquals(3500L, timeline.sentences[1].endMs)
+
+        assertEquals(
+            NarrationHighlight(sentenceId = 0, words = listOf(NarrationKey(10, 0))),
+            ReaderNarrationTimeline.highlightAt(timeline, 1100L, leadMs = 0L)
+        )
+        // Short inter-word gap holds the just-spoken word inside the active sentence.
+        assertEquals(
+            NarrationHighlight(sentenceId = 0, words = listOf(NarrationKey(10, 0))),
+            ReaderNarrationTimeline.highlightAt(timeline, 1540L, leadMs = 0L)
+        )
+        // Within 35ms of the next word, transition smoothly to the next word.
+        assertEquals(
+            NarrationHighlight(sentenceId = 0, words = listOf(NarrationKey(10, 1))),
+            ReaderNarrationTimeline.highlightAt(timeline, 1580L, leadMs = 0L)
+        )
+        // Second sentence and its words resolve cleanly.
+        assertEquals(
+            NarrationHighlight(sentenceId = 1, words = listOf(NarrationKey(10, 3))),
+            ReaderNarrationTimeline.highlightAt(timeline, 2700L, leadMs = 0L)
+        )
+    }
+
+    @Test fun `split drop cap shares timestamp and highlights together`() {
+        val dropCapData = BookNarrationData(
+            true, 1, 74, "api/tv/books/74/narration/audio/$hash", hash, 10000,
+            listOf(
+                NarrationChapter(
+                    10, "source",
+                    listOf(
+                        NarrationCue(0, 1000, 1400),
+                        NarrationCue(1, 1000, 1400),
+                        NarrationCue(2, 1500, 1900)
+                    ),
+                    emptyList()
+                )
+            )
+        )
+        val page = NarrationPage(
+            words = listOf(NarrationKey(10, 0), NarrationKey(10, 1), NarrationKey(10, 2)),
+            images = emptyList(),
+            sentences = listOf(NarrationSentence(0, listOf(NarrationKey(10, 0), NarrationKey(10, 1), NarrationKey(10, 2))))
+        )
+        val timeline = ReaderNarrationTimeline.pageTimeline(dropCapData, page, mapOf(10 to "source"))!!
+        assertEquals(
+            NarrationHighlight(sentenceId = 0, words = listOf(NarrationKey(10, 0), NarrationKey(10, 1))),
+            ReaderNarrationTimeline.highlightAt(timeline, 1200L, leadMs = 0L)
+        )
+    }
+
+    @Test fun `narrated image highlights when audio enters image cue`() {
+        val page = NarrationPage(
+            words = listOf(NarrationKey(10, 0)),
+            images = listOf(NarrationKey(10, 0)),
+            sentences = listOf(NarrationSentence(0, listOf(NarrationKey(10, 0))))
+        )
+        val timeline = ReaderNarrationTimeline.pageTimeline(data, page, mapOf(10 to "source"))!!
+        assertEquals(
+            NarrationHighlight(image = NarrationKey(10, 0)),
+            ReaderNarrationTimeline.highlightAt(timeline, 5500L, leadMs = 0L)
+        )
+    }
+
+    @Test fun `longer inter-sentence pause lingers briefly and pre-lights next sentence`() {
+        val pausedData = BookNarrationData(
+            true, 1, 74, "api/tv/books/74/narration/audio/$hash", hash, 10000,
+            listOf(
+                NarrationChapter(
+                    10, "source",
+                    listOf(
+                        NarrationCue(0, 1000, 1500),
+                        NarrationCue(1, 3000, 3500)
+                    ),
+                    emptyList()
+                )
+            )
+        )
+        val page = NarrationPage(
+            words = listOf(NarrationKey(10, 0), NarrationKey(10, 1)),
+            images = emptyList(),
+            sentences = listOf(
+                NarrationSentence(0, listOf(NarrationKey(10, 0))),
+                NarrationSentence(1, listOf(NarrationKey(10, 1)))
+            )
+        )
+        val timeline = ReaderNarrationTimeline.pageTimeline(pausedData, page, mapOf(10 to "source"))!!
+        assertEquals(0, ReaderNarrationTimeline.highlightAt(timeline, 1700L, leadMs = 0L)?.sentenceId)
+        assertNull(ReaderNarrationTimeline.highlightAt(timeline, 2200L, leadMs = 0L))
+        assertEquals(1, ReaderNarrationTimeline.highlightAt(timeline, 2850L, leadMs = 0L)?.sentenceId)
+    }
 }
