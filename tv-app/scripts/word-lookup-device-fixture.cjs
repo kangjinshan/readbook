@@ -9,7 +9,17 @@ const policy = { dailyLimitMinutes: 120, continuousLimitMinutes: 45, restMinutes
   forbiddenStartTime: '00:00', forbiddenEndTime: '00:00',
   allowedFontSizes: ['small', 'medium', 'large'], allowedThemes: ['yellow', 'white', 'dark'] };
 const lookups = new Map(), attempts = new Map();
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64'
+);
 http.createServer(async (req, res) => {
+  if (req.url && req.url.startsWith('/storage/parsed/') && req.url.endsWith('.png')) {
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'private, max-age=604800');
+    res.setHeader('Vary', 'Authorization');
+    return res.end(TINY_PNG);
+  }
   res.setHeader('Content-Type', 'application/json');
   if (req.url === '/qa') return res.end(JSON.stringify([...lookups.values()]));
   let raw = ''; for await (const chunk of req) raw += chunk;

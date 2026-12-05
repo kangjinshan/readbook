@@ -18,6 +18,19 @@ import controlRoutes from './routes/control';
 import statsRoutes from './routes/stats';
 import tvRoutes from './routes/tv';
 
+export function applyStorageStaticHeaders(
+  res: express.Response,
+  filePath: string,
+  storageRoot: string = path.resolve('./storage')
+): void {
+  const parsedRoot = path.join(path.resolve(storageRoot), 'parsed') + path.sep;
+  const resolved = path.resolve(filePath);
+  if (resolved.startsWith(parsedRoot) && resolved.includes(`${path.sep}assets${path.sep}`)) {
+    res.setHeader('Cache-Control', 'private, max-age=604800');
+    res.setHeader('Vary', 'Authorization');
+  }
+}
+
 /**
  * 创建Express应用
  */
@@ -86,7 +99,12 @@ export async function createApp(): Promise<express.Application> {
   }));
 
   // 静态文件服务（封面、解析后的章节等）- 添加权限验证
-  app.use('/storage', storageAuth, express.static(path.resolve('./storage')));
+  const storageRoot = path.resolve('./storage');
+  app.use('/storage', storageAuth, express.static(storageRoot, {
+    setHeaders: (res, filePath) => {
+      applyStorageStaticHeaders(res, filePath, storageRoot);
+    }
+  }));
 
   // API路由
   app.use('/api/auth', authRoutes);

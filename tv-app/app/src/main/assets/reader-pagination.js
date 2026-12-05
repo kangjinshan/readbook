@@ -60,19 +60,33 @@
       }
       return false;
     }
-    if (!anchored && (nodes.filter(illustration).length < (largePrint ? 1 : 2) || nodes.filter(function (n) {
-      return pageBreak(n, false) || pageBreak(n, true);
-    }).length < (largePrint ? 1 : 2))) return null;
+    var info = nodes.map(function (node) {
+      return {
+        node: node,
+        media: !!illustration(node),
+        anchor: anchored ? pageAnchor(node) : false,
+        breakBefore: pageBreak(node, true),
+        breakAfter: pageBreak(node, false)
+      };
+    });
+    if (!anchored) {
+      var minCount = largePrint ? 1 : 2;
+      var mediaCount = 0, breakCount = 0;
+      for (var k = 0; k < info.length; k++) {
+        if (info[k].media) mediaCount++;
+        if (info[k].breakBefore || info[k].breakAfter) breakCount++;
+      }
+      if (mediaCount < minCount || breakCount < minCount) return null;
+    }
     var groups = [], group = [], hasImage = false;
     function flush() {
       if (group.length) groups.push(group);
       group = []; hasImage = false;
     }
-    nodes.forEach(function (node) {
-      var media = !!illustration(node);
-      if (pageBreak(node, true) || (anchored ? pageAnchor(node) : media && hasImage)) flush();
-      group.push(node); hasImage = hasImage || media;
-      if (pageBreak(node, false)) flush();
+    info.forEach(function (item) {
+      if (item.breakBefore || (anchored ? item.anchor : item.media && hasImage)) flush();
+      group.push(item.node); hasImage = hasImage || item.media;
+      if (item.breakAfter) flush();
     });
     flush();
     return makePublisherPages(content, groups);
@@ -150,74 +164,131 @@
       }
     });
   }
-  function spreadHalf(p, pageWidth, pageHeight) {
-    if (p.original) p.inner.replaceChildren(...p.original);
-    else {
-      softenLines(p.inner);
-      p.original = Array.from(p.inner.children);
-    }
-    p.page.classList.remove('readbook-wide');
-    p.page.style.width = pageWidth + 'px'; p.page.style.height = pageHeight + 'px';
-    p.media.forEach(function (box) { box.style.height = '0px'; box.removeAttribute('data-readbook-silent'); });
-    // Measure the actual flow, including collapsed margins and nested wrappers.
-    var innerTop = p.inner.getBoundingClientRect().top;
-    var bottom = p.original.reduce(function (edge, block) {
-      return Math.max(edge, block.getBoundingClientRect().bottom);
-    }, innerTop);
-    var reserve = p.media.length ? Math.min(p.inner.clientHeight * .24, 110) : 0;
-    var budget = p.inner.clientHeight - (bottom - innerTop);
-    p.media.forEach(function (box) { box.style.height = Math.max(0, budget / p.media.length) + 'px'; });
-    return budget >= reserve && !p.fullSpread;
-  }
-  function widePage(p, pageWidth) {
-    p.page.classList.add('readbook-wide'); p.page.style.width = pageWidth + 'px';
-    var art = document.createElement('div'), pane = document.createElement('div'), text = document.createElement('div');
-    art.className = 'readbook-art'; pane.className = 'readbook-text-window'; text.className = 'readbook-text-columns';
-    p.original.forEach(function (node) {
-      (p.media.includes(node) ? art : text).appendChild(node);
-    });
-    pane.appendChild(text);
-    if (p.media.length) p.inner.appendChild(art);
-    if (!text.textContent.trim() && p.media.length) {
-      art.style.flexBasis = '100%'; screens.push({page: p.page}); return;
-    }
-    p.inner.appendChild(pane);
-    var h = Math.max(1, p.inner.clientHeight - 24);
-    text.style.maxHeight = h + 'px';
-    // An explicit height enables horizontal continuation even for one long paragraph.
-    if (text.scrollHeight > h || text.scrollWidth > pane.clientWidth) text.style.height = h + 'px';
-    var columnWidth = pane.getBoundingClientRect().width;
-    var parts = 1 + Math.round((pane.scrollWidth - pane.clientWidth) / Math.max(1, columnWidth));
-    var cues = [];
-    if (parts > 1) {
-      var adjacentWord = function (blocks, last) {
-        for (var block of blocks) {
-          if (p.media.includes(block)) continue;
-          var words = Array.from(block.querySelectorAll('.readbook-word')).filter(function (word) {
-            return word.getClientRects().length > 0;
-          });
-          if (words.length) return last ? words[words.length - 1] : words[0];
-        }
-      };
-      p.media.forEach(function (box) {
-        var at = p.original.indexOf(box);
-        var word = adjacentWord(p.original.slice(at + 1), false) || adjacentWord(p.original.slice(0, at).reverse(), true);
-        if (word) cues.push({box: box, word: word});
-      });
-    }
-    for (var part = 0; part < parts; part++) screens.push({page: p.page, pane: pane, part: part, cues: cues});
-  }
   function layoutLargePrint(content) {
     content.style.display = 'flex'; content.style.columnWidth = 'auto'; content.style.padding = '0';
     content.style.width = width + 'px'; content.style.height = height + 'px';
     screens = [];
+    var halfWidth = width / 2;
+    // Pass 1 (writes only): normalize all pages at half-spread width before measuring.
+    for (var pIdx = 0; pIdx < publisherPages.length; pIdx++) {
+      var pageObj = publisherPages[pIdx];
+      if (pageObj.original) {
+        if (pageObj.page.classList.contains('readbook-wide')) {
+          pageObj.inner.replaceChildren(...pageObj.original);
+        }
+      } else {
+        softenLines(pageObj.inner);
+        pageObj.original = Array.from(pageObj.inner.children);
+      }
+      pageObj.page.classList.remove('readbook-wide');
+      pageObj.page.style.width = halfWidth + 'px';
+      pageObj.page.style.height = height + 'px';
+      pageObj.media.forEach(function (box) { box.style.height = '0px'; box.removeAttribute('data-readbook-silent'); });
+    }
+    // Pass 2 (reads only): single browser layout measures every publisher page.
+    for (var mIdx = 0; mIdx < publisherPages.length; mIdx++) {
+      var mp = publisherPages[mIdx];
+      var innerH = mp.inner.clientHeight;
+      var innerTop = mp.inner.getBoundingClientRect().top;
+      var bottom = innerTop;
+      for (var bIdx = 0; bIdx < mp.original.length; bIdx++) {
+        var edge = mp.original[bIdx].getBoundingClientRect().bottom;
+        if (edge > bottom) bottom = edge;
+      }
+      var reserve = mp.media.length ? Math.min(innerH * .24, 110) : 0;
+      var budget = innerH - (bottom - innerTop);
+      mp._innerH = innerH;
+      mp._budget = budget;
+      mp._fits = budget >= reserve && !mp.fullSpread;
+    }
+    // Pass 3 (writes only): apply spread image heights or construct wide-page containers.
+    var entries = [];
+    var wideTextEntries = [];
+    function queueWidePage(p) {
+      p.page.classList.add('readbook-wide');
+      p.page.style.width = width + 'px';
+      var art = document.createElement('div'), pane = document.createElement('div'), text = document.createElement('div');
+      art.className = 'readbook-art'; pane.className = 'readbook-text-window'; text.className = 'readbook-text-columns';
+      p.original.forEach(function (node) {
+        (p.media.includes(node) ? art : text).appendChild(node);
+      });
+      pane.appendChild(text);
+      if (p.media.length) p.inner.appendChild(art);
+      if (!text.textContent.trim() && p.media.length) {
+        art.style.flexBasis = '100%';
+        entries.push({type: 'image', page: p.page});
+        return;
+      }
+      p.inner.appendChild(pane);
+      var h = Math.max(1, p._innerH - 24);
+      text.style.maxHeight = h + 'px';
+      var entry = {type: 'wide', p: p, pane: pane, text: text, h: h, parts: 1, cues: []};
+      entries.push(entry);
+      wideTextEntries.push(entry);
+    }
     for (var i = 0; i < publisherPages.length; i += 2) {
       var a = publisherPages[i], b = publisherPages[i + 1];
-      var fitsA = spreadHalf(a, width / 2, height), fitsB = b ? spreadHalf(b, width / 2, height) : true;
-      if (fitsA && fitsB) screens.push({page: a.page});
-      else {
-        widePage(a, width);
-        if (b) widePage(b, width);
+      if (a._fits && (!b || b._fits)) {
+        a.media.forEach(function (box) { box.style.height = Math.max(0, a._budget / a.media.length) + 'px'; });
+        if (b) b.media.forEach(function (box) { box.style.height = Math.max(0, b._budget / b.media.length) + 'px'; });
+        entries.push({type: 'spread', a: a, b: b});
+      } else {
+        queueWidePage(a);
+        if (b) queueWidePage(b);
+      }
+    }
+    // Pass 4 (batched reads -> writes -> reads): measure multi-column continuation on wide pages.
+    if (wideTextEntries.length) {
+      var needsHeight = [];
+      for (var wIdx = 0; wIdx < wideTextEntries.length; wIdx++) {
+        var item = wideTextEntries[wIdx];
+        if (item.text.scrollHeight > item.h || item.text.scrollWidth > item.pane.clientWidth) {
+          needsHeight.push(item);
+        }
+      }
+      for (var nIdx = 0; nIdx < needsHeight.length; nIdx++) {
+        // An explicit height enables horizontal continuation even for one long paragraph.
+        needsHeight[nIdx].text.style.height = needsHeight[nIdx].h + 'px';
+      }
+      for (var cIdx = 0; cIdx < wideTextEntries.length; cIdx++) {
+        var we = wideTextEntries[cIdx];
+        var columnWidth = we.pane.getBoundingClientRect().width;
+        we.parts = 1 + Math.round((we.pane.scrollWidth - we.pane.clientWidth) / Math.max(1, columnWidth));
+        if (we.parts > 1 && we.p.media.length) {
+          var pRef = we.p;
+          var adjacentWord = function (blocks, last) {
+            for (var block of blocks) {
+              if (pRef.media.includes(block)) continue;
+              var words = block.querySelectorAll('.readbook-word');
+              if (last) {
+                for (var wi = words.length - 1; wi >= 0; wi--) {
+                  if (words[wi].getClientRects().length > 0) return words[wi];
+                }
+              } else {
+                for (var wf = 0; wf < words.length; wf++) {
+                  if (words[wf].getClientRects().length > 0) return words[wf];
+                }
+              }
+            }
+          };
+          pRef.media.forEach(function (box) {
+            var at = pRef.original.indexOf(box);
+            var word = adjacentWord(pRef.original.slice(at + 1), false) || adjacentWord(pRef.original.slice(0, at).reverse(), true);
+            if (word) we.cues.push({box: box, word: word});
+          });
+        }
+      }
+    }
+    for (var eIdx = 0; eIdx < entries.length; eIdx++) {
+      var ent = entries[eIdx];
+      if (ent.type === 'spread') {
+        screens.push({page: ent.a.page, pages: ent.b ? [ent.a.page, ent.b.page] : [ent.a.page]});
+      } else if (ent.type === 'image') {
+        screens.push({page: ent.page, pages: [ent.page]});
+      } else {
+        for (var part = 0; part < ent.parts; part++) {
+          screens.push({page: ent.p.page, pages: [ent.p.page], pane: ent.pane, part: part, cues: ent.cues});
+        }
       }
     }
     return Math.max(1, screens.length);
@@ -327,8 +398,79 @@
     }
     extent.style.width = (screens && screens.length ? screens[screens.length - 1].page.offsetLeft + width : count * width) + 'px';
     index = Math.max(0, Math.min(index, count - 1));
-    window.__readbookShowPage(index);
+    showPage(index, ready);
     return count;
+  }
+  function isEffectivelyHidden(node) {
+    var content = document.getElementById('chapter-content');
+    for (var cur = node; cur && cur !== content; cur = cur.parentElement) {
+      if (cur.hidden || getComputedStyle(cur).display === 'none') return true;
+    }
+    return false;
+  }
+  function hydrateImg(img, includeHidden) {
+    if (!img || !img.dataset || !img.dataset.readbookSrc) return null;
+    if (!includeHidden && isEffectivelyHidden(img)) return null;
+    var src = img.dataset.readbookSrc;
+    delete img.dataset.readbookSrc;
+    img.src = src;
+    return img;
+  }
+  function pagesForScreen(screenIndex) {
+    if (screens && screens[screenIndex]) {
+      return screens[screenIndex].pages || (screens[screenIndex].page ? [screens[screenIndex].page] : []);
+    }
+    if (publisherPages) {
+      var first = publisherPages[screenIndex * 2], second = publisherPages[screenIndex * 2 + 1];
+      var list = [];
+      if (first) list.push(first.page);
+      if (second) list.push(second.page);
+      return list;
+    }
+    return [];
+  }
+  function hydrateScreenWindow(centerIndex) {
+    if (!publisherPages) return;
+    var order = [centerIndex, centerIndex + 1, centerIndex + 2, centerIndex - 1];
+    order.forEach(function (idx) {
+      if (idx < 0 || idx >= count) return;
+      pagesForScreen(idx).forEach(function (pageEl) {
+        pageEl.querySelectorAll('img[data-readbook-src]').forEach(function (img) {
+          hydrateImg(img, false);
+        });
+      });
+    });
+  }
+  function showPage(requested, shouldHydrate) {
+    index = Math.max(0, Math.min(requested, count - 1));
+    var scroller = document.getElementById('page-scroll');
+    var screen = screens && screens[index];
+    scroller.scrollLeft = screen ? screen.page.offsetLeft : index * width; scroller.scrollTop = 0;
+    if (screen && screen.pane) {
+      screen.pane.scrollLeft = Math.round(screen.part * screen.pane.getBoundingClientRect().width);
+      screen.cues.forEach(function (cue) {
+        cue.box.toggleAttribute('data-readbook-silent', !window.__readbookVisibleRects(cue.word, scroller.getBoundingClientRect()).length);
+      });
+    }
+    if (shouldHydrate) hydrateScreenWindow(index);
+    return index;
+  }
+  function waitForImages(imgList, timeoutMs) {
+    if (!imgList.length) return Promise.resolve();
+    var pending = imgList.map(function (img) {
+      if (img.complete) return Promise.resolve();
+      return new Promise(function (resolve) {
+        img.addEventListener('load', resolve, {once: true});
+        img.addEventListener('error', resolve, {once: true});
+      });
+    });
+    return Promise.race([Promise.all(pending), new Promise(function (resolve) { setTimeout(resolve, timeoutMs); })]);
+  }
+  function loadedFontCount() {
+    if (!document.fonts) return 0;
+    var n = 0;
+    document.fonts.forEach(function (f) { if (f.status === 'loaded') n++; });
+    return n;
   }
   // A continuation can have offscreen columns whose rectangles cross behind
   // the illustration. Both word navigation and narration use the painted pane.
@@ -341,43 +483,54 @@
     });
   };
   window.__readbookShowPage = function (requested) {
-    index = Math.max(0, Math.min(requested, count - 1));
-    var scroller = document.getElementById('page-scroll');
-    var screen = screens && screens[index];
-    scroller.scrollLeft = screen ? screen.page.offsetLeft : index * width; scroller.scrollTop = 0;
-    if (screen && screen.pane) {
-      screen.pane.scrollLeft = Math.round(screen.part * screen.pane.getBoundingClientRect().width);
-      screen.cues.forEach(function (cue) {
-        cue.box.toggleAttribute('data-readbook-silent', !window.__readbookVisibleRects(cue.word, scroller.getBoundingClientRect()).length);
-      });
-    }
-    return index;
+    return showPage(requested, true);
   };
   window.__readbookWaitForReady = function () {
     if (ready || initializing) return;
     initializing = true;
-    var images = Array.from(document.images).map(function (img) {
-      if (img.complete) return Promise.resolve();
-      return new Promise(function (resolve) {
-        img.addEventListener('load', resolve, {once: true}); img.addEventListener('error', resolve, {once: true});
+    var content = document.getElementById('chapter-content');
+    largePrint = document.body.classList.contains('readbook-large-print');
+    fixedCanvas = installFixedCanvas(content);
+    if (largePrint && fixedCanvas) {
+      publisherPages = fixedReadingPage(content, fixedCanvas);
+      if (publisherPages) fixedCanvas = null;
+    }
+    if (!fixedCanvas && !publisherPages) publisherPages = installPublisherPages(content);
+
+    var imagesToWait = [];
+    if (publisherPages) {
+      // Publisher/large-print pagination does not depend on .readbook-illustration intrinsic size.
+      // Keep inline images inside text blocks synchronous so text height measurement stays exact.
+      content.querySelectorAll('img').forEach(function (img) {
+        if (!img.closest('.readbook-illustration')) {
+          hydrateImg(img, false);
+          if (img.getAttribute('src')) imagesToWait.push(img);
+        }
       });
-    });
-    var assets = Promise.all(images.concat(document.fonts ? [document.fonts.ready] : []));
-    Promise.race([assets, new Promise(function (resolve) { setTimeout(resolve, 10000); })])
+    } else {
+      content.querySelectorAll('img[data-readbook-src]').forEach(function (img) {
+        hydrateImg(img, true);
+      });
+      imagesToWait = Array.from(document.images);
+    }
+
+    var waits = [waitForImages(imagesToWait, 10000)];
+    if (document.fonts && document.fonts.size > 0) {
+      waits.push(Promise.race([document.fonts.ready, new Promise(function (resolve) { setTimeout(resolve, 6000); })]));
+    }
+    Promise.all(waits)
       .then(async function () {
         if (ready) return;
-        var content = document.getElementById('chapter-content');
-        largePrint = document.body.classList.contains('readbook-large-print');
-        fixedCanvas = installFixedCanvas(content);
-        if (largePrint && fixedCanvas) {
-          publisherPages = fixedReadingPage(content, fixedCanvas);
-          if (publisherPages) fixedCanvas = null;
+        var fontsBefore = loadedFontCount();
+        var pageCount = layout();
+        if (document.fonts && document.fonts.size > 0) {
+          await Promise.race([document.fonts.ready, new Promise(function (resolve) { setTimeout(resolve, 6000); })]);
+          if (loadedFontCount() !== fontsBefore) {
+            await new Promise(function (resolve) { requestAnimationFrame(resolve); });
+            pageCount = layout();
+          }
         }
-        if (!fixedCanvas && !publisherPages) publisherPages = installPublisherPages(content);
-        layout();
-        if (document.fonts) await document.fonts.ready;
-        await new Promise(function (resolve) { requestAnimationFrame(function () { requestAnimationFrame(resolve); }); });
-        var pageCount = layout(); ready = true;
+        ready = true;
         document.getElementById('chapter-content').style.visibility = 'visible';
         var sourcePages = screens ? screens.map(function (screen) { return screen.page.dataset.sourcePage; }) : [];
         window.ReadBookBridge.onLayoutReady(String(pageCount), sourcePages.join(','));

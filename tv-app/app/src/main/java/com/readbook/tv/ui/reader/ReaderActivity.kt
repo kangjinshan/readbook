@@ -57,7 +57,16 @@ import com.readbook.tv.util.Theme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
 import java.io.File
 import android.util.Base64
@@ -80,9 +89,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     private lateinit var preferenceManager: PreferenceManager
     private lateinit var readingControlCoordinator: ReadingControlCoordinator
     private lateinit var remoteControlHandler: RemoteControlHandler
-    private val readerPhrases by lazy {
-        assets.open("reader-phrases.txt").bufferedReader().useLines { ReaderPhrases(it) }
-    }
+    private val readerPhrases: ReaderPhrases
+        get() = (application as ReadBookApp).readerPhrases
     private val nativeWords by lazy { NativeWordSelector(readerPhrases) { showWordLookup(it) } }
     private var selectingWords = false
     private var lookupJob: Job? = null
@@ -97,6 +105,10 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     private var narrationFile: File? = null
     private var narrationJob: Job? = null
     private var narrationResumeJob: Job? = null
+    private var prefetchJob: Job? = null
+    private val sessionChapters = ConcurrentHashMap<Int, Chapter>()
+    private val inFlightChapters = ConcurrentHashMap<Int, Deferred<Chapter?>>()
+    private val prefetchedAssets = ConcurrentHashMap.newKeySet<String>()
     private var narrationPlayer: ReaderNarrationPlayer? = null
     private var narrationState = ReaderNarrationPlayer.State.PAUSED
     private var narrationEnabled = true
@@ -307,6 +319,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     override fun onDestroy() {
+        prefetchJob?.cancel()
         narrationJob?.cancel()
         narrationPlayer?.close()
         lookupJob?.cancel()
@@ -564,9 +577,16 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
 
                     return runCatching {
                         val response = ApiClient.openAuthorizedResource(url)
-                        val body = response.body ?: return@runCatching null
+                        val body = response.body ?: run {
+                            response.close()
+                            return@runCatching null
+                        }
                         val contentType = body.contentType()
-                        val mimeType = contentType?.type + "/" + contentType?.subtype
+                        val mimeType = if (contentType != null) {
+                            "${contentType.type}/${contentType.subtype}"
+                        } else {
+                            ReaderChapterPrefetcher.guessMimeType(url)
+                        }
                         val encoding = contentType?.charset(Charsets.UTF_8)?.name() ?: "utf-8"
                         WebResourceResponse(
                             mimeType,
@@ -783,6 +803,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
     }
 
     private suspend fun reloadCurrentChapterContent(keepCurrentProgress: Boolean) {
+        val loadStartedMs = SystemClock.elapsedRealtime()
         beginNarrationPage()
         binding.loadingIndicator.visibility = View.VISIBLE
 
@@ -792,9 +813,8 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             return
         }
 
-        val loadedChapter = withContext(Dispatchers.IO) {
-            bookRepository.getChapterContent(bookId, chapterMeta.chapterIndex)
-        }
+        val loadedChapter = fetchChapterForSession(chapterMeta.chapterIndex)
+        val chapterFetchedMs = SystemClock.elapsedRealtime()
 
         if (loadedChapter == null) {
             showLoadError("missing_chapter_content")
@@ -810,10 +830,10 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             val position = chapters.indexOfFirst { it.chapterIndex == chapterWithContent.chapterIndex }
             val firstPosition = position - position % 2
             val first = if (position == firstPosition) chapterWithContent else
-                bookRepository.getChapterContent(bookId, chapters[firstPosition].chapterIndex)
+                fetchChapterForSession(chapters[firstPosition].chapterIndex)
             val second = chapters.getOrNull(firstPosition + 1)?.let {
                 if (it.chapterIndex == chapterWithContent.chapterIndex) chapterWithContent else
-                    bookRepository.getChapterContent(bookId, it.chapterIndex)
+                    fetchChapterForSession(it.chapterIndex)
             }
             if (first != null && second != null && isSeparatePrintedPage(first) && isSeparatePrintedPage(second)) {
                 chapterWithContent = first.copy(
@@ -860,6 +880,12 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
 
                 renderCurrentPage()
                 binding.loadingIndicator.visibility = View.GONE
+                Log.i(
+                    TAG,
+                    "ReaderPerf book=$bookId ch=${chapterWithContent.chapterIndex} pages=$currentHtmlPageCount " +
+                        "fetchMs=${chapterFetchedMs - loadStartedMs} totalMs=${SystemClock.elapsedRealtime() - loadStartedMs}"
+                )
+                scheduleUpcomingPrefetch(chapterWithContent, lastSourceChapter)
                 return
             }
         }
@@ -891,6 +917,79 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
 
         renderCurrentPage()
         binding.loadingIndicator.visibility = View.GONE
+        scheduleUpcomingPrefetch(chapterWithContent, lastSourceChapter)
+    }
+
+    private suspend fun fetchChapterForSession(chapterIndex: Int): Chapter? {
+        sessionChapters[chapterIndex]?.let { return it }
+        val existing = inFlightChapters[chapterIndex]
+        if (existing != null && !existing.isCancelled) {
+            return existing.await()
+        }
+        val deferred = lifecycleScope.async(Dispatchers.IO) {
+            bookRepository.getChapterContent(bookId, chapterIndex)?.also {
+                sessionChapters[chapterIndex] = it
+            }
+        }
+        deferred.invokeOnCompletion { inFlightChapters.remove(chapterIndex, deferred) }
+        val winner = inFlightChapters.putIfAbsent(chapterIndex, deferred)
+        return if (winner != null && !winner.isCancelled) {
+            deferred.cancel()
+            winner.await()
+        } else {
+            if (winner != null) {
+                inFlightChapters[chapterIndex] = deferred
+            }
+            deferred.await()
+        }
+    }
+
+    private fun scheduleUpcomingPrefetch(current: Chapter, lastVisibleChapterIndex: Int) {
+        if (isFinishing || isNavigatingToLock) return
+        val targets = ReaderChapterPrefetcher.selectChaptersToPrefetch(chapters, lastVisibleChapterIndex)
+        val baseOrigin = ApiClient.getBaseUrl()
+        prefetchJob?.cancel()
+        prefetchJob = lifecycleScope.launch(Dispatchers.IO) {
+            // Let the active screen's images and fonts claim bandwidth first.
+            delay(350)
+            if (!isActive) return@launch
+
+            // Warm remaining assets of the current multi-image chapter in the background.
+            prefetchChapterAssets(current, baseOrigin)
+
+            for (target in targets) {
+                if (!isActive) return@launch
+                val fetched = runCatching { fetchChapterForSession(target.chapterIndex) }.getOrNull() ?: continue
+                prefetchChapterAssets(fetched, baseOrigin)
+            }
+        }
+    }
+
+    private suspend fun prefetchChapterAssets(chapter: Chapter, allowedBaseUrl: String) {
+        val renderBaseUrl = chapter.renderBaseUrl?.takeIf { it.isNotBlank() } ?: return
+        val cssTexts = ReaderRenderCssJson.decode(chapter.renderCssJson)
+        val urls = ReaderChapterPrefetcher.extractAssetUrls(
+            baseUrl = renderBaseUrl,
+            html = chapter.renderHtml,
+            cssTexts = cssTexts,
+            allowedBaseUrl = allowedBaseUrl
+        ).filter { it !in prefetchedAssets }
+        if (urls.isEmpty()) return
+
+        val semaphore = Semaphore(4)
+        coroutineScope {
+            urls.map { url ->
+                async(Dispatchers.IO) {
+                    if (!isActive) return@async
+                    semaphore.withPermit {
+                        if (!isActive) return@withPermit
+                        if (ApiClient.prefetchAuthorizedResource(url)) {
+                            prefetchedAssets.add(url)
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
     }
 
     private fun isSeparatePrintedPage(chapter: Chapter): Boolean =
@@ -940,6 +1039,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         val illustratedSeries = title.startsWith("Nate the Great", ignoreCase = true) ||
             title.equals("The Case of the Fleeing Fang", ignoreCase = true)
         val cssBlock = document.cssTexts.joinToString("\n") { "<style>$it</style>" }
+        val renderedHtml = ReaderChapterPrefetcher.deferImagesInHtml(document.html)
         val pagePaddingHorizontal = 0
         val pagePaddingTop = 0
         val pagePaddingBottom = 0
@@ -1092,7 +1192,10 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                 }
                 #chapter-content .readbook-publisher-page {
                   flex: 0 0 auto; padding: 36px 30px 22px; overflow: hidden;
+                  contain: layout style;
                 }
+                #chapter-content .readbook-word { cursor: pointer; }
+                #chapter-content img[data-readbook-src]:not([src]) { opacity: 0; }
                 #chapter-content .readbook-publisher-inner { height: 100%; }
                 #chapter-content .readbook-publisher-inner > * { break-before: auto; break-after: auto; }
                 #chapter-content .readbook-publisher-inner p { padding: 0; }
@@ -1166,7 +1269,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                 <div id="reader-book-title">${android.text.TextUtils.htmlEncode(intent.getStringExtra(EXTRA_BOOK_TITLE).orEmpty())}</div>
                 <div id="page-shell">
                   <div id="page-scroll">
-                    <div id="chapter-content" data-reader-chapter="${document.chapterIndex}">${document.html}</div>
+                    <div id="chapter-content" data-reader-chapter="${document.chapterIndex}">$renderedHtml</div>
                   </div>
                 </div>
               </div>
@@ -2140,6 +2243,7 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
         if (ReadingGateGuards.canEnterReader(state)) return
 
         isNavigatingToLock = true
+        prefetchJob?.cancel()
         narrationPlayer?.stop()
         lifecycleScope.launch {
             if (RestAutoBookmark.shouldCreateFor(state) && hasLoadedProgressState) {

@@ -127,11 +127,20 @@
     return false;
   }
 
-  function buildVisibleSentences(visibleWordSet) {
+  function buildVisibleSentences(visibleWordSet, visiblePages) {
     sentenceIndex.clear();
     var content = document.getElementById('chapter-content');
     if (!content) return [];
-    var walker = document.createTreeWalker(content, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    var filter = visiblePages ? {
+      acceptNode: function (n) {
+        if (n.nodeType === Node.ELEMENT_NODE && n.classList &&
+            n.classList.contains('readbook-publisher-page') && !visiblePages.has(n)) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    } : null;
+    var walker = document.createTreeWalker(content, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, filter);
     var sentences = [];
     var currentBlock = null;
     var currentWords = [];
@@ -473,16 +482,53 @@
       if (fixed) return true; // The whole fixed canvas is one printed spread.
       return window.__readbookVisibleRects(node, viewport).length > 0;
     }
-    var visibleWords = Array.from(document.querySelectorAll('[data-narration-word]')).filter(visible);
+    function isImageHidden(node) {
+      if (getComputedStyle(node).visibility === 'hidden') return true;
+      var content = document.getElementById('chapter-content');
+      for (var cur = node; cur && cur !== content; cur = cur.parentElement) {
+        if (cur.hidden || getComputedStyle(cur).display === 'none') return true;
+      }
+      return false;
+    }
+    function visibleImage(node) {
+      if (node.closest('[data-readbook-silent]')) return false;
+      if (fixed) return true;
+      if (isImageHidden(node)) return false;
+      if (window.__readbookVisibleRects(node, viewport).length > 0) return true;
+      // When a visible illustration is still loading/decoding, check its laid-out box
+      // so narration image cues are not missed while the bitmap decodes.
+      var box = node.closest('.readbook-illustration');
+      if (box && (!node.complete || node.naturalWidth === 0) && (node.getAttribute('src') || node.dataset.readbookSrc)) {
+        return window.__readbookVisibleRects(box, viewport).length > 0;
+      }
+      return false;
+    }
+    var visiblePages = null;
+    var wordCandidates, imageCandidates;
+    if (!fixed && document.body.classList.contains('readbook-publisher')) {
+      var pageEls = Array.from(document.querySelectorAll('#chapter-content > .readbook-publisher-page')).filter(function (page) {
+        var pr = page.getBoundingClientRect();
+        return pr.right > viewport.left + 1 && pr.left < viewport.right - 1;
+      });
+      visiblePages = new Set(pageEls);
+      wordCandidates = [];
+      imageCandidates = [];
+      pageEls.forEach(function (page) {
+        page.querySelectorAll('[data-narration-word]').forEach(function (w) { wordCandidates.push(w); });
+        page.querySelectorAll('[data-narration-image]').forEach(function (img) { imageCandidates.push(img); });
+      });
+    } else {
+      wordCandidates = Array.from(document.querySelectorAll('[data-narration-word]'));
+      imageCandidates = Array.from(document.querySelectorAll('[data-narration-image]'));
+    }
+    var visibleWords = wordCandidates.filter(visible);
     var visibleWordSet = new Set(visibleWords);
-    var sentences = fixed ? [] : buildVisibleSentences(visibleWordSet);
+    var sentences = fixed ? [] : buildVisibleSentences(visibleWordSet, visiblePages);
     return {
       words: visibleWords.map(function (n) {
         return [Number(n.dataset.narrationChapter), Number(n.dataset.narrationWord)];
       }),
-      images: Array.from(document.querySelectorAll('[data-narration-image]')).filter(function (n) {
-        return !n.closest('[data-readbook-silent]') && visible(n);
-      }).map(function (n) {
+      images: imageCandidates.filter(visibleImage).map(function (n) {
         return [Number(n.dataset.narrationChapter), Number(n.dataset.narrationImage)];
       }),
       sentences: sentences

@@ -3,10 +3,12 @@ package com.readbook.tv.data.api
 import android.content.Context
 import com.readbook.tv.BuildConfig
 import okhttp3.Cache
+import okhttp3.Dispatcher
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.logging.HttpLoggingInterceptor
+import okio.blackholeSink
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.io.File
@@ -33,10 +35,11 @@ object ApiClient {
     private const val MAX_RETRIES = 3
     private const val INITIAL_BACKOFF_MS = 1000L
     private const val MAX_BACKOFF_MS = 10000L
+    private const val HTTP_CACHE_SIZE_BYTES = 192L * 1024 * 1024
 
     fun initialize(context: Context) {
         if (cache == null) {
-            cache = Cache(File(context.cacheDir, "http_cache"), 20L * 1024 * 1024)
+            cache = Cache(File(context.cacheDir, "http_cache"), HTTP_CACHE_SIZE_BYTES)
         }
         rebuildRetrofit()
     }
@@ -66,6 +69,25 @@ object ApiClient {
             .build()
 
         return resourceClient.newCall(request).execute()
+    }
+
+    /**
+     * 后台预热授权静态资源（图片、字体）到共享的 OkHttp 磁盘缓存。
+     * 仅允许同源 `/storage/parsed/` 路径；纯缓存命中时直接关闭，不重复读盘。
+     */
+    fun prefetchAuthorizedResource(url: String): Boolean {
+        if (!url.startsWith(baseUrl) || !url.contains("/storage/parsed/")) {
+            return false
+        }
+        return runCatching {
+            openAuthorizedResource(url).use { response ->
+                if (!response.isSuccessful) return@use false
+                if (response.networkResponse != null) {
+                    response.body?.source()?.readAll(blackholeSink())
+                }
+                true
+            }
+        }.getOrDefault(false)
     }
 
     @Volatile
@@ -140,7 +162,12 @@ object ApiClient {
     }
 
     private fun createResourceClient(): OkHttpClient {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 12
+        }
         return OkHttpClient.Builder()
+            .dispatcher(dispatcher)
             .cache(cache)
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)

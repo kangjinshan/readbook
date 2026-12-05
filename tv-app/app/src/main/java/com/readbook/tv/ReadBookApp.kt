@@ -17,6 +17,7 @@ import com.readbook.tv.service.PreferenceBackedGateStatePreferences
 import com.readbook.tv.service.ReadingControlCoordinator
 import com.readbook.tv.service.ReadingGateState
 import com.readbook.tv.service.ReadingStateRepair
+import com.readbook.tv.ui.reader.ReaderPhrases
 import com.readbook.tv.util.PreferenceManager
 import java.util.UUID
 
@@ -52,6 +53,11 @@ class ReadBookApp : Application() {
         private set
     lateinit var syncRepository: SyncRepository
         private set
+
+    // 全应用共享的词组匹配表，避免每次进书重复解析 8000+ 词条
+    val readerPhrases: ReaderPhrases by lazy {
+        assets.open("reader-phrases.txt").bufferedReader().useLines { ReaderPhrases(it) }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -104,6 +110,10 @@ class ReadBookApp : Application() {
         // 初始化设备 Token
         initDeviceToken()
         refreshReadingStateForToday()
+        Thread({ runCatching { readerPhrases } }, "ReaderPhrasesWarmup").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     /**

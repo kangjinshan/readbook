@@ -46,7 +46,19 @@
   }
   function visibleWords() {
     var scroller = document.getElementById('page-scroll').getBoundingClientRect();
-    return Array.from(document.querySelectorAll('#chapter-content .readbook-word')).filter(function (word) {
+    var candidates;
+    if (document.body.classList.contains('readbook-publisher')) {
+      candidates = [];
+      document.querySelectorAll('#chapter-content > .readbook-publisher-page').forEach(function (page) {
+        var pr = page.getBoundingClientRect();
+        if (pr.right > scroller.left + 1 && pr.left < scroller.right - 1) {
+          page.querySelectorAll('.readbook-word').forEach(function (w) { candidates.push(w); });
+        }
+      });
+    } else {
+      candidates = Array.from(document.querySelectorAll('#chapter-content .readbook-word'));
+    }
+    return candidates.filter(function (word) {
       return window.__readbookVisibleRects(word, scroller).length > 0 && getComputedStyle(word).visibility === 'visible';
     });
   }
@@ -178,17 +190,19 @@
         if (match[0].length > 64) continue;
         fragment.appendChild(document.createTextNode(text.slice(last, match.index)));
         var span = document.createElement('span'); span.className = 'readbook-word';
-        span.textContent = match[0]; span.style.cursor = 'pointer';
-        span.addEventListener('click', function (event) {
-          if (event.button !== 0) return;
-          event.preventDefault(); event.stopPropagation(); lookup(event.currentTarget, true);
-        });
+        span.textContent = match[0];
         fragment.appendChild(span); last = match.index + match[0].length;
       }
       fragment.appendChild(document.createTextNode(text.slice(last)));
       node.parentNode.replaceChild(fragment, node);
     });
     indexPhrases(content);
+    content.addEventListener('click', function (event) {
+      if (event.button !== 0) return;
+      var target = event.target && event.target.closest ? event.target.closest('.readbook-word') : null;
+      if (!target || !content.contains(target)) return;
+      event.preventDefault(); event.stopPropagation(); lookup(target, true);
+    });
     content.addEventListener('mouseover', function (event) {
       if (event.target.matches('.readbook-word') && event.target !== selected) choose(event.target);
     });

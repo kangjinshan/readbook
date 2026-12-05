@@ -721,4 +721,116 @@ class ReaderNarrationPlayerDeviceTest {
             }
         }
     }
+
+    @Test fun multiImagePublisherChapterHydratesNearbyScreensPreservesNarrationAndWordLookup() {
+        org.junit.Assume.assumeTrue(
+            "Requires isolated device fixture build",
+            BuildConfig.DEFAULT_BASE_URL == "http://127.0.0.1:8896/"
+        )
+        ensureReadingPolicyUnrestricted()
+        val id = 90023L
+        val pagesHtml = (1..12).joinToString("") { p ->
+            val hiddenExtra = if (p == 1) {
+                "<img class='hidden-direct' style='display:none' src='assets/hidden-direct.png' />" +
+                    "<div class='squeeze-amzn' style='display:none'><img class='hidden-wrapped' src='assets/hidden-wrapped.png' /></div>"
+            } else ""
+            "<div style='page-break-before: always'>" +
+                "<img class='story-art' data-page='$p' src='assets/page-$p.png' />$hiddenExtra" +
+                "</div>" +
+                "<p>Page $p has an apple by the river.</p>"
+        }
+        val html = "<div class='readbook-epub-body'>$pagesHtml</div>"
+        runBlocking {
+            app.database.bookDao().insertBook(Book(id, "Nate the Great Deferred QA", null, null, 12, 1, downloaded = true))
+            app.database.chapterDao().insertChapters(listOf(Chapter(
+                id, id, 0, "Nate the Great", 1, 12,
+                content = "Page 1 has an apple by the river.",
+                renderMode = "webview",
+                renderBaseUrl = "${BuildConfig.DEFAULT_BASE_URL}storage/parsed/book_$id/",
+                renderHtml = html,
+                downloaded = true
+            )))
+        }
+        try {
+            ActivityScenario.launch<ReaderActivity>(
+                Intent(app, ReaderActivity::class.java)
+                    .putExtra(ReaderActivity.EXTRA_BOOK_ID, id)
+                    .putExtra(ReaderActivity.EXTRA_BOOK_TITLE, "Nate the Great Deferred QA")
+                    .putExtra(ReaderActivity.EXTRA_TOTAL_PAGES, 12)
+            ).use { scenario ->
+                await {
+                    var ready = false
+                    scenario.onActivity {
+                        ready = it.findViewById<View>(R.id.loadingIndicator).visibility != View.VISIBLE
+                    }
+                    ready && js(scenario, "document.querySelectorAll('.readbook-publisher-page').length === 12") == "true"
+                }
+
+                // Wait for page 1 image to finish hydrating and decoding via shouldInterceptRequest.
+                await {
+                    js(
+                        scenario,
+                        "(function(){ var img = document.querySelector('img[data-page=\"1\"]'); return !!(img && img.getAttribute('src') && img.complete && img.naturalWidth > 0); })()"
+                    ) == "true"
+                }
+
+                val initialState = JSONObject(js(scenario, """(function(){
+                    var p1 = document.querySelector('img[data-page="1"]');
+                    var p12 = document.querySelector('img[data-page="12"]');
+                    var hd = document.querySelector('img.hidden-direct');
+                    var hw = document.querySelector('img.hidden-wrapped');
+                    var nar = window.__readbookNarrationPage();
+                    return {
+                        p1Hydrated: !!(p1 && p1.getAttribute('src') && !p1.dataset.readbookSrc),
+                        p12Deferred: !!(p12 && !p12.getAttribute('src') && p12.dataset.readbookSrc),
+                        hiddenDirectUntouched: !!(hd && !hd.getAttribute('src') && hd.dataset.readbookSrc),
+                        hiddenWrappedUntouched: !!(hw && !hw.getAttribute('src') && hw.dataset.readbookSrc),
+                        narrationImages: nar.images.map(function(pair){ return pair[1]; })
+                    };
+                })()"""))
+                assertTrue("Screen 0 image should hydrate", initialState.getBoolean("p1Hydrated"))
+                assertTrue("Far-off page 12 image must stay deferred", initialState.getBoolean("p12Deferred"))
+                assertTrue("Direct display:none fallback image must stay unhydrated", initialState.getBoolean("hiddenDirectUntouched"))
+                assertTrue("Ancestor display:none fallback image must stay unhydrated", initialState.getBoolean("hiddenWrappedUntouched"))
+                // Image indices on page 1: 0 = page-1.png (visible), 1 = hidden-direct.png (hidden), 2 = hidden-wrapped.png (hidden), 3 = page-2.png (visible on facing page).
+                val narImages = initialState.getJSONArray("narrationImages")
+                val reported = (0 until narImages.length()).map { narImages.getInt(it) }
+                assertTrue("Visible page-1 image cue must be reported: $reported", reported.contains(0))
+                assertFalse("Hidden direct image must not be reported: $reported", reported.contains(1))
+                assertFalse("Hidden wrapped image must not be reported: $reported", reported.contains(2))
+
+                // Delegated word click still triggers word lookup cleanly.
+                js(
+                    scenario,
+                    "Array.from(document.querySelectorAll('#chapter-content .readbook-word')).find(function(w){ return w.textContent === 'apple'; }).click()"
+                )
+                await {
+                    var matched = false
+                    scenario.onActivity {
+                        matched = it.findViewById<View>(R.id.wordLookupPanel).visibility == View.VISIBLE &&
+                            it.findViewById<TextView>(R.id.lookupMeaning).text.toString() == "苹果"
+                    }
+                    matched
+                }
+                key(scenario, KeyEvent.KEYCODE_BACK)
+
+                // Navigating forward hydrates later screens on demand.
+                repeat(5) {
+                    key(scenario, KeyEvent.KEYCODE_DPAD_RIGHT)
+                    Thread.sleep(120)
+                }
+                await {
+                    js(
+                        scenario,
+                        "(function(){ var img = document.querySelector('img[data-page=\"12\"]'); return !!(img && img.getAttribute('src') && img.complete && img.naturalWidth > 0); })()"
+                    ) == "true"
+                }
+            }
+        } finally {
+            runBlocking {
+                app.database.chapterDao().deleteChaptersByBookId(id)
+                app.database.bookDao().deleteBookById(id)
+            }
+        }
+    }
 }
