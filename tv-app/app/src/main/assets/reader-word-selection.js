@@ -97,6 +97,23 @@
     choose(words[target]);
     return true;
   };
+  window.__readbookWordSelectNarration = function (keys) {
+    var words = visibleWords();
+    if (!words.length) return false;
+    var target = null;
+    if (Array.isArray(keys)) {
+      for (var i = 0; i < keys.length && !target; i++) {
+        var pair = keys[i];
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        var ch = String(pair[0]), idx = String(pair[1]);
+        target = words.find(function (w) {
+          return w.dataset.narrationChapter === ch && w.dataset.narrationWord === idx;
+        });
+      }
+    }
+    choose(target || words[0]);
+    return true;
+  };
   window.__readbookWordConfirm = function () { if (selected) lookup(selected); };
   window.__readbookWordClear = clear;
   function indexPhrases(content) {

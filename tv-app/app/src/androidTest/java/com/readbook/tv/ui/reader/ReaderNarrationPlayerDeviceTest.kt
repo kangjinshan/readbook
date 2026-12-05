@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.webkit.WebView
+import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.readbook.tv.BuildConfig
@@ -540,6 +541,177 @@ class ReaderNarrationPlayerDeviceTest {
                 scenario.onActivity { activity ->
                     assertEquals(ReaderNarrationPlayer.State.PAUSED, stateField.get(activity))
                 }
+            }
+        } finally {
+            audioFile.delete()
+            runBlocking {
+                app.database.chapterDao().deleteChaptersByBookId(id)
+                app.database.bookDao().deleteBookById(id)
+            }
+        }
+    }
+
+    @Test fun wordSelectionDuringActiveNarrationAnchorsToJustFinishedWordAndPhrase() {
+        org.junit.Assume.assumeTrue(
+            "Requires isolated device fixture build",
+            BuildConfig.DEFAULT_BASE_URL == "http://127.0.0.1:8896/"
+        )
+        ensureReadingPolicyUnrestricted()
+        val id = 90022L
+        val html = "<p>Harry apple river. We eat ice cream today.</p>"
+        val audioFile = silence()
+        runBlocking {
+            app.database.bookDao().insertBook(Book(id, "Narration Anchor QA", null, null, 1, 1, downloaded = true))
+            app.database.chapterDao().insertChapters(listOf(Chapter(
+                id, id, 0, "Chapter 1", 1, 1,
+                content = "Harry apple river. We eat ice cream today.",
+                renderMode = "webview",
+                renderBaseUrl = "http://127.0.0.1/",
+                renderHtml = html,
+                downloaded = true
+            )))
+        }
+        try {
+            ActivityScenario.launch<ReaderActivity>(
+                Intent(app, ReaderActivity::class.java)
+                    .putExtra(ReaderActivity.EXTRA_BOOK_ID, id)
+                    .putExtra(ReaderActivity.EXTRA_BOOK_TITLE, "Narration Anchor QA")
+                    .putExtra(ReaderActivity.EXTRA_TOTAL_PAGES, 1)
+            ).use { scenario ->
+                val stateField = ReaderActivity::class.java.getDeclaredField("narrationState").apply { isAccessible = true }
+                val selectingField = ReaderActivity::class.java.getDeclaredField("selectingWords").apply { isAccessible = true }
+                val playerField = ReaderActivity::class.java.getDeclaredField("narrationPlayer").apply { isAccessible = true }
+                val dataField = ReaderActivity::class.java.getDeclaredField("narrationData").apply { isAccessible = true }
+                val fileField = ReaderActivity::class.java.getDeclaredField("narrationFile").apply { isAccessible = true }
+                val playMethod = ReaderActivity::class.java.getDeclaredMethod("playCurrentNarration", Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible = true }
+
+                await {
+                    var ready = false
+                    scenario.onActivity {
+                        ready = it.findViewById<View>(R.id.loadingIndicator).visibility != View.VISIBLE &&
+                            com.readbook.tv.service.SyncService.authorizedSessionBook.value == id
+                    }
+                    ready && js(scenario, "!!document.querySelector('[data-narration-word]')") == "true"
+                }
+
+                // Word indices: 0=Harry, 1=apple, 2=river, 3=We, 4=eat, 5=ice, 6=cream, 7=today.
+                // Wide windows for word 2 ("river") and word 6 ("cream") make pressing OK deterministic.
+                val cues = listOf(
+                    NarrationCue(0, 300L, 700L),
+                    NarrationCue(1, 800L, 1200L),
+                    NarrationCue(2, 1300L, 2900L),
+                    NarrationCue(3, 3000L, 3300L),
+                    NarrationCue(4, 3400L, 3700L),
+                    NarrationCue(5, 3800L, 4100L),
+                    NarrationCue(6, 4200L, 5500L),
+                    NarrationCue(7, 5600L, 5900L)
+                )
+                val narrationData = BookNarrationData(
+                    available = true,
+                    schemaVersion = 1,
+                    bookId = id,
+                    audioUrl = "api/tv/books/$id/narration/audio/" + "d".repeat(64),
+                    audioSha256 = "d".repeat(64),
+                    durationMs = 6000L,
+                    chapters = listOf(NarrationChapter(0, ReaderNarrationTimeline.sourceHash(html), cues, emptyList()))
+                )
+                scenario.onActivity { activity ->
+                    dataField.set(activity, narrationData)
+                    fileField.set(activity, audioFile)
+                    playMethod.invoke(activity, true)
+                }
+
+                // Wait until "apple" (800..1200) has finished and "river" (1300..2900) is underway.
+                await {
+                    var inWindow = false
+                    scenario.onActivity { activity ->
+                        val state = stateField.get(activity) as ReaderNarrationPlayer.State
+                        val player = playerField.get(activity) as? ReaderNarrationPlayer
+                        inWindow = state == ReaderNarrationPlayer.State.PLAYING && (player?.positionMs ?: 0L) >= 1450L
+                    }
+                    inWindow
+                }
+
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                val paintedAfterFirstOk = js(
+                    scenario,
+                    "JSON.stringify(Array.from(document.querySelectorAll('#chapter-content .readbook-word')).filter(function(w){return w.style.backgroundColor;}).map(function(w){return w.textContent;}))"
+                )
+                assertEquals("\"[\\\"apple\\\"]\"", paintedAfterFirstOk)
+                val overlayPaused = js(scenario, "document.getElementById('readbook-narration-overlay').classList.contains('is-paused')")
+                assertEquals("true", overlayPaused)
+                screenshot("narration-anchor-word")
+
+                // Confirming looks up the anchored word ("apple") directly.
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                await {
+                    var ready = false
+                    scenario.onActivity {
+                        val panel = it.findViewById<View>(R.id.wordLookupPanel)
+                        val meaning = it.findViewById<TextView>(R.id.lookupMeaning).text.toString()
+                        ready = panel.visibility == View.VISIBLE && meaning.contains("苹果")
+                    }
+                    ready
+                }
+                scenario.onActivity {
+                    assertEquals("apple", it.findViewById<TextView>(R.id.lookupWord).text.toString())
+                }
+
+                // Exit popup + word selection so narration resumes.
+                key(scenario, KeyEvent.KEYCODE_BACK)
+                key(scenario, KeyEvent.KEYCODE_BACK)
+
+                // Wait until "ice" (3800..4100) has finished and "cream" (4200..5500) is underway.
+                await {
+                    var inPhraseWindow = false
+                    scenario.onActivity { activity ->
+                        val state = stateField.get(activity) as ReaderNarrationPlayer.State
+                        val player = playerField.get(activity) as? ReaderNarrationPlayer
+                        inPhraseWindow = state == ReaderNarrationPlayer.State.PLAYING && (player?.positionMs ?: 0L) >= 4300L
+                    }
+                    inPhraseWindow
+                }
+
+                // Anchoring on "ice" selects the whole phrase "ice cream".
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                val paintedPhrase = js(
+                    scenario,
+                    "JSON.stringify(Array.from(document.querySelectorAll('#chapter-content .readbook-word')).filter(function(w){return w.style.backgroundColor;}).map(function(w){return w.textContent;}))"
+                )
+                assertEquals("\"[\\\"ice\\\",\\\"cream\\\"]\"", paintedPhrase)
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                await {
+                    var ready = false
+                    scenario.onActivity {
+                        val panel = it.findViewById<View>(R.id.wordLookupPanel)
+                        val meaning = it.findViewById<TextView>(R.id.lookupMeaning).text.toString()
+                        ready = panel.visibility == View.VISIBLE && meaning.contains("冰淇淋")
+                    }
+                    ready
+                }
+                scenario.onActivity {
+                    assertEquals("ice cream", it.findViewById<TextView>(R.id.lookupWord).text.toString())
+                }
+
+                // Exit word selection, then pause narration explicitly and verify OK falls back to word 0 ("Harry").
+                key(scenario, KeyEvent.KEYCODE_BACK)
+                key(scenario, KeyEvent.KEYCODE_BACK)
+                scenario.onActivity { activity ->
+                    val pause = ReaderActivity::class.java.getDeclaredMethod(
+                        "pauseNarration",
+                        Boolean::class.javaPrimitiveType,
+                        NarrationHighlight::class.java
+                    ).apply { isAccessible = true }
+                    pause.invoke(activity, false, null)
+                    assertFalse(selectingField.getBoolean(activity))
+                }
+                key(scenario, KeyEvent.KEYCODE_DPAD_CENTER)
+                val paintedWhenPaused = js(
+                    scenario,
+                    "JSON.stringify(Array.from(document.querySelectorAll('#chapter-content .readbook-word')).filter(function(w){return w.style.backgroundColor;}).map(function(w){return w.textContent;}))"
+                )
+                assertEquals("\"[\\\"Harry\\\"]\"", paintedWhenPaused)
             }
         } finally {
             audioFile.delete()

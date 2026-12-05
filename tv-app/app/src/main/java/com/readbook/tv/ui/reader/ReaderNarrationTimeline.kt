@@ -154,6 +154,26 @@ object ReaderNarrationTimeline {
         return null
     }
 
+    /**
+     * Resolve the word to anchor word-selection when the user presses OK during active narration:
+     * prefer the word that most recently finished playing, falling back to the word currently
+     * being spoken if no word on the page has completed yet.
+     */
+    fun selectionAnchorWord(
+        timeline: NarrationPageTimeline,
+        positionMs: Long
+    ): NarrationWordSpan? {
+        if (positionMs < timeline.range.startMs - 150L || positionMs > timeline.range.endMs + 250L) return null
+        val allWords = timeline.sentences.flatMap { it.words }
+        if (allWords.isEmpty()) return null
+        return allWords
+            .filter { it.endMs <= positionMs }
+            .maxWithOrNull(compareBy<NarrationWordSpan> { it.endMs }.thenBy { it.startMs })
+            ?: allWords
+                .filter { it.startMs <= positionMs }
+                .maxWithOrNull(compareBy<NarrationWordSpan> { it.startMs }.thenBy { it.endMs })
+    }
+
     private fun findSentence(sentences: List<NarrationSentenceSpan>, t: Long): NarrationSentenceSpan? {
         if (sentences.isEmpty()) return null
         sentences.firstOrNull { t in it.startMs..it.endMs }?.let { return it }

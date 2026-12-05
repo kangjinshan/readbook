@@ -1808,7 +1808,10 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             homeConfirmVisible = isHomeConfirmVisible()
         )
 
-    private fun pauseNarration(keepHighlight: Boolean = false) {
+    private fun pauseNarration(
+        keepHighlight: Boolean = false,
+        highlightOverride: NarrationHighlight? = null
+    ) {
         narrationResumeJob?.cancel()
         val isComplete = narrationState == ReaderNarrationPlayer.State.COMPLETE
         val isActivelyRunning = narrationStartedGeneration == narrationGeneration
@@ -1829,11 +1832,24 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
                 binding.narrationStatus.text = "朗读已暂停"
             }
         }
-        if (keepHighlight && narrationHighlight != null) {
-            renderNarrationHighlight(narrationHighlight, paused = true)
+        val targetHighlight = highlightOverride ?: narrationHighlight
+        if (keepHighlight && targetHighlight != null) {
+            renderNarrationHighlight(targetHighlight, paused = true)
         } else {
             clearNarrationHighlight()
         }
+    }
+
+    private fun activeNarrationSelectionAnchor(): NarrationWordSpan? {
+        val timeline = narrationTimeline ?: return null
+        val positionMs = when {
+            narrationState == ReaderNarrationPlayer.State.PLAYING ->
+                narrationPlayer?.positionMs?.takeIf { it >= 0L }
+            narrationResumeJob?.isActive == true ->
+                narrationResumePosition
+            else -> null
+        } ?: return null
+        return ReaderNarrationTimeline.selectionAnchorWord(timeline, positionMs)
     }
 
     private fun scheduleNarrationResume() {
@@ -2209,10 +2225,32 @@ class ReaderActivity : AppCompatActivity(), RemoteControlHandler.RemoteControlCa
             showWordSelectionHint()
             return
         }
+        val anchor = activeNarrationSelectionAnchor()
+        val pausedHighlight = anchor?.let { NarrationHighlight(sentenceId = it.sentenceId, words = it.words) }
         selectingWords = true
-        pauseNarration(keepHighlight = true)
+        pauseNarration(keepHighlight = true, highlightOverride = pausedHighlight)
         showWordSelectionHint()
-        moveWordSelection(0)
+        if (anchor != null) {
+            selectNarrationWordOrFirst(anchor.words)
+        } else {
+            moveWordSelection(0)
+        }
+    }
+
+    private fun selectNarrationWordOrFirst(words: List<NarrationKey>) {
+        val keys = org.json.JSONArray().apply {
+            words.forEach { key ->
+                put(org.json.JSONArray().put(key.chapterIndex).put(key.index))
+            }
+        }
+        binding.chapterWebView.evaluateJavascript(
+            "window.__readbookWordSelectNarration && window.__readbookWordSelectNarration($keys)"
+        ) { result ->
+            if (result != "true" && selectingWords) {
+                stopWordSelection()
+                Toast.makeText(this, "本页没有可选的英文单词", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun showWordSelectionHint() {

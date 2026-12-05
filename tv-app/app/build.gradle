@@ -14,8 +14,8 @@ android {
         applicationId "com.readbook.tv"
         minSdk 21
         targetSdk 34
-        versionCode 18
-        versionName "1.4.1"
+        versionCode 19
+        versionName "1.4.2"
         buildConfigField "String", "DEFAULT_BASE_URL", "\"${readbookBaseUrl}\""
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
